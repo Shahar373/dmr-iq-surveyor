@@ -83,6 +83,14 @@ ATTRIBUTION_FREQUENCY_MATCH = "frequency_match"
 FLAG_LEVEL_WHILE_ON = "level_while_on"
 FLAG_HEARD_BY_ENVELOPE_ONLY = "heard_by_envelope_only"
 FLAG_LEVEL_WINDOW_AVERAGE = "level_window_average"
+# ... and of one whose emitter is declared on several frequencies (a trunked
+# site's repeaters): which of them the measurement comes from.
+FLAG_HEARD_ON_FURTHER_FREQUENCY = "heard_on_further_frequency"
+FLAG_HEARD_ON_SEVERAL_FREQUENCIES = "heard_on_several_frequencies"
+# The most frequencies one emitter may be declared on. A Capacity Plus site
+# is at most eight trunked repeaters and a few data ones; each frequency is
+# another channel a drive follows sample by sample.
+MAX_EMITTER_FREQUENCIES = 12
 ATTRIBUTION_AMBIGUOUS_NEIGHBOUR = "ambiguous_neighbour"
 
 # An intermittent emitter that was not heard at a stop may simply not have
@@ -195,6 +203,12 @@ CREATE TABLE IF NOT EXISTS emitter_solutions (
 );
 CREATE INDEX IF NOT EXISTS idx_emitter_solutions_emitter
     ON emitter_solutions(emitter_id, emitter_solution_id);
+CREATE TABLE IF NOT EXISTS emitter_frequencies (
+    emitter_id INTEGER NOT NULL REFERENCES emitter_targets(emitter_id) ON DELETE CASCADE,
+    frequency_hz REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(emitter_id, frequency_hz)
+);
 """
 
 
@@ -213,6 +227,11 @@ def connect_emitter_database(path: str | Path) -> sqlite3.Connection:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(emitter_measurements)")}
     if "position_sigma_m" not in columns:
         connection.execute("ALTER TABLE emitter_measurements ADD COLUMN position_sigma_m REAL")
+    if "heard_frequencies_json" not in columns:
+        connection.execute(
+            "ALTER TABLE emitter_measurements ADD COLUMN heard_frequencies_json TEXT NOT NULL "
+            "DEFAULT '[]'"
+        )
     connection.commit()
     return connection
 
@@ -288,22 +307,141 @@ def upsert_emitter(
     return get_emitter(connection, key)
 
 
+def _with_frequencies(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    emitter = dict(row)
+    emitter["further_frequencies_hz"] = [
+        float(item[0])
+        for item in connection.execute(
+            "SELECT frequency_hz FROM emitter_frequencies WHERE emitter_id = ? "
+            "ORDER BY frequency_hz",
+            (emitter["emitter_id"],),
+        )
+    ]
+    return emitter
+
+
 def get_emitter(connection: sqlite3.Connection, emitter_key: str) -> dict[str, Any]:
     row = connection.execute(
         "SELECT * FROM emitter_targets WHERE emitter_key = ?", (emitter_key,)
     ).fetchone()
     if row is None:
         raise EmitterError(f"unknown emitter: {emitter_key}")
-    return dict(row)
+    return _with_frequencies(connection, row)
 
 
 def list_emitters(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [
-        dict(row)
+        _with_frequencies(connection, row)
         for row in connection.execute(
             "SELECT * FROM emitter_targets ORDER BY frequency_hz, emitter_key"
-        )
+        ).fetchall()
     ]
+
+
+def emitter_frequencies(emitter: dict[str, Any]) -> list[float]:
+    """Every frequency an emitter is declared on: its own first, then the further ones."""
+    return [
+        float(emitter["frequency_hz"]),
+        *(float(value) for value in emitter.get("further_frequencies_hz") or ()),
+    ]
+
+
+def set_further_frequencies(
+    connection: sqlite3.Connection, emitter_key: str, frequencies_hz: Sequence[float]
+) -> dict[str, Any]:
+    """Declare the further frequencies of an emitter, replacing those stored.
+
+    One emitter on several frequencies is one transmitting *place*: a trunked
+    site whose repeaters each have a frequency and take turns being on the
+    air. A measurement of it is heard when any of the frequencies is. Nothing
+    changes about what the detector looks for; only which observations are
+    read as this emitter. An empty list makes it a single-frequency emitter
+    again, which is what every emitter was before.
+
+    Refused, before anything is written: a frequency within tolerance of the
+    emitter's own or of another of the list (it would be the same channel
+    twice), and one within tolerance of another declared emitter (every
+    observation between them would be ambiguous).
+    """
+    emitter = get_emitter(connection, emitter_key)
+    key = str(emitter["emitter_key"])
+    accepted = check_further_frequencies(
+        connection,
+        emitter_key=key,
+        frequency_hz=float(emitter["frequency_hz"]),
+        tolerance_hz=float(emitter["tolerance_hz"]),
+        frequencies_hz=frequencies_hz,
+    )
+    now = datetime.now(UTC).isoformat()
+    connection.execute(
+        "DELETE FROM emitter_frequencies WHERE emitter_id = ?", (emitter["emitter_id"],)
+    )
+    connection.executemany(
+        "INSERT INTO emitter_frequencies(emitter_id, frequency_hz, created_at) VALUES (?, ?, ?)",
+        [(emitter["emitter_id"], frequency, now) for frequency in accepted],
+    )
+    connection.execute(
+        "UPDATE emitter_targets SET updated_at = ? WHERE emitter_id = ?",
+        (now, emitter["emitter_id"]),
+    )
+    connection.commit()
+    return get_emitter(connection, key)
+
+
+def check_further_frequencies(
+    connection: sqlite3.Connection,
+    *,
+    emitter_key: str,
+    frequency_hz: float,
+    tolerance_hz: float,
+    frequencies_hz: Sequence[float],
+) -> list[float]:
+    """The further frequencies as they would be stored, or the reason they cannot be.
+
+    Writes nothing, so a caller can refuse before it has changed anything.
+    The emitter need not exist yet: it is told apart from the others by its
+    key.
+    """
+    key = emitter_key
+    tolerance = float(tolerance_hz)
+    primary = float(frequency_hz)
+    accepted: list[float] = []
+    for value in frequencies_hz:
+        try:
+            frequency = float(value)
+        except (TypeError, ValueError) as exc:
+            raise EmitterError(f"{key}: a further frequency must be a number of Hz") from exc
+        if not math.isfinite(frequency) or frequency <= 0:
+            raise EmitterError(f"{key}: a further frequency must be a positive number of Hz")
+        if any(abs(frequency - other) <= 1.0 for other in (primary, *accepted)):
+            continue  # the same frequency given twice
+        for other in (primary, *accepted):
+            if abs(frequency - other) <= tolerance:
+                raise EmitterError(
+                    f"{key}: {frequency / 1e6:.6f} MHz is within {tolerance:g} Hz of "
+                    f"{other / 1e6:.6f} MHz, which this emitter already has; they would be "
+                    "one channel counted twice"
+                )
+        accepted.append(frequency)
+    if len(accepted) + 1 > MAX_EMITTER_FREQUENCIES:
+        raise EmitterError(
+            f"{key}: an emitter may be declared on at most {MAX_EMITTER_FREQUENCIES} "
+            f"frequencies, got {len(accepted) + 1}"
+        )
+    for other in list_emitters(connection):
+        if other["emitter_key"] == key:
+            continue
+        reach = max(tolerance, float(other["tolerance_hz"]))
+        for theirs in emitter_frequencies(other):
+            for frequency in accepted:
+                if abs(frequency - theirs) <= reach:
+                    raise EmitterError(
+                        f"{key}: {frequency / 1e6:.6f} MHz is within {reach:g} Hz of "
+                        f"{theirs / 1e6:.6f} MHz, declared for emitter "
+                        f"{other['emitter_key']!r}; every observation between them would be "
+                        "ambiguous"
+                    )
+    return sorted(accepted)
 
 
 def remove_emitter(connection: sqlite3.Connection, emitter_key: str) -> None:
@@ -315,6 +453,9 @@ def remove_emitter(connection: sqlite3.Connection, emitter_key: str) -> None:
     )
     connection.execute(
         "DELETE FROM emitter_solutions WHERE emitter_id = ?", (emitter["emitter_id"],)
+    )
+    connection.execute(
+        "DELETE FROM emitter_frequencies WHERE emitter_id = ?", (emitter["emitter_id"],)
     )
     connection.execute(
         "DELETE FROM emitter_targets WHERE emitter_id = ?", (emitter["emitter_id"],)
@@ -330,9 +471,61 @@ def _neighbours(emitters: list[dict[str, Any]]) -> dict[int, list[str]]:
             if other["emitter_id"] == emitter["emitter_id"]:
                 continue
             reach = max(float(emitter["tolerance_hz"]), float(other["tolerance_hz"]))
-            if abs(float(emitter["frequency_hz"]) - float(other["frequency_hz"])) <= reach:
+            if any(
+                abs(ours - theirs) <= reach
+                for ours in emitter_frequencies(emitter)
+                for theirs in emitter_frequencies(other)
+            ):
                 found[int(emitter["emitter_id"])].append(str(other["emitter_key"]))
     return found
+
+
+# --- one emitter on several frequencies -------------------------------------
+
+
+def combine_readings(readings: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """One level for an emitter heard on one or more of its frequencies.
+
+    Each reading is `{"frequency_hz", "level_db", "level_bins"}`; `level_bins`
+    is how many envelope bins the level was read from, or 0 for a level taken
+    from the averaged spectrum.
+
+    Levels read while on (`level_bins` > 0) are pooled, each weighted by the
+    time it was read over: that is the site's power while it was on the air,
+    whichever repeater carried it. The strongest is not taken instead,
+    because the largest of several noisy readings reads high, by more the
+    more frequencies happened to be heard. Only when no frequency was heard
+    by its envelope is a window-average level used, and then the strongest:
+    an average over silences reads low, so the highest is the least wrong.
+
+    One reading comes back as it is, which is every measurement of an
+    emitter with one frequency.
+    """
+    if not readings:
+        return None
+    gated = [item for item in readings if int(item.get("level_bins") or 0) > 0]
+    if gated:
+        chosen = max(gated, key=lambda item: int(item["level_bins"]))
+        if len(gated) == 1:
+            level = float(chosen["level_db"])
+        else:
+            weight = sum(int(item["level_bins"]) for item in gated)
+            level = 10.0 * math.log10(
+                sum(
+                    int(item["level_bins"]) * 10.0 ** (float(item["level_db"]) / 10.0)
+                    for item in gated
+                )
+                / weight
+            )
+    else:
+        chosen = max(readings, key=lambda item: float(item["level_db"]))
+        level = float(chosen["level_db"])
+    return {
+        "level_db": level,
+        "while_on": bool(gated),
+        "frequency_hz": float(chosen["frequency_hz"]),
+        "heard_hz": sorted(float(item["frequency_hz"]) for item in readings),
+    }
 
 
 # --- position uncertainty ---------------------------------------------------
@@ -450,23 +643,73 @@ def build_emitter_run_measurements(
                 "analysed area"
             )
 
-        observation = _nearest_observation(observations, frequency_hz, tolerance_hz)
-        # A drive that followed this channel sample by sample (`survey.burst`)
-        # says more about an intermittent emitter than the averaged spectrum
-        # can: it hears bursts the spectrum's few frames miss, and its level
-        # is the level while the emitter was on. Read only for an emitter
-        # declared intermittent, and only from a run that carries it, so every
-        # other measurement is derived exactly as before.
-        burst = (
-            burst_for_frequency(run_settings, frequency_hz, tolerance_hz)
-            if emitter["emission"] == EMISSION_INTERMITTENT
-            else None
-        )
-        burst_heard = (
-            burst is not None and bool(burst.get("detected")) and burst.get("level_db") is not None
-        )
-        detected = observation is not None or burst_heard
-        covered = _covered(run, frequency_hz, resolved.passband_guard_hz)
+        # Each frequency the emitter is declared on is read on its own, and
+        # the emitter is heard when any of them is. One frequency, which is
+        # what every emitter had before, takes the same path with one entry.
+        #
+        # A drive that followed a channel sample by sample (`survey.burst`)
+        # says more than the averaged spectrum can: it hears bursts the
+        # spectrum's few frames miss, and its level is the level while the
+        # emitter was on. Read for an emitter declared intermittent and for
+        # one on several frequencies -- a site whose repeaters take turns is
+        # bursty on each of them however it is declared -- and only from a
+        # run that carries it, so every other measurement is derived exactly
+        # as before.
+        frequencies = emitter_frequencies(emitter)
+        follows = emitter["emission"] == EMISSION_INTERMITTENT or len(frequencies) > 1
+        found: dict[float, tuple[dict[str, Any] | None, bool]] = {}
+        readings: list[dict[str, Any]] = []
+        run_carries_burst = False
+        for each in frequencies:
+            seen = _nearest_observation(observations, each, tolerance_hz)
+            followed = burst_for_frequency(run_settings, each, tolerance_hz) if follows else None
+            run_carries_burst = run_carries_burst or followed is not None
+            on_air = (
+                followed is not None
+                and bool(followed.get("detected"))
+                and followed.get("level_db") is not None
+            )
+            found[each] = (seen, on_air)
+            if on_air:
+                readings.append({
+                    "frequency_hz": each,
+                    "level_db": float(followed["level_db"]),
+                    "level_bins": max(int(followed.get("level_bins") or 0), 1),
+                })
+            elif seen is not None:
+                readings.append({
+                    "frequency_hz": each,
+                    "level_db": observation_level(seen, resolved.level_metric)[0],
+                    "level_bins": 0,
+                })
+        covered_by = {
+            each: _covered(run, each, resolved.passband_guard_hz) for each in frequencies
+        }
+        # A level from inside the measured passband is preferred to one from
+        # its roll-off; only when nothing else was heard is that one used,
+        # and then it is said to be unreliable below.
+        inside = [item for item in readings if covered_by[item["frequency_hz"]]]
+        combined = combine_readings(inside or readings)
+        detected = combined is not None
+        heard_hz = sorted(item["frequency_hz"] for item in readings)
+        if combined is not None:
+            observation = found[combined["frequency_hz"]][0]
+            burst_heard = bool(combined["while_on"])
+            covered = covered_by[combined["frequency_hz"]]
+        else:
+            observation, burst_heard = None, False
+            # Not heard: that is only "looked and heard nothing" if every
+            # frequency the emitter could have been on was looked at.
+            covered = all(covered_by.values())
+        if len(frequencies) > 1:
+            attribution_detail += (
+                f"; declared on {len(frequencies)} frequencies as one transmitting place"
+                + (
+                    ", heard on " + ", ".join(f"{each / 1e6:.6f}" for each in heard_hz) + " MHz"
+                    if heard_hz
+                    else ""
+                )
+            )
 
         if run_excluded is not None and (excludes_detections or not detected):
             usability = USABILITY_RUN_EXCLUDED
@@ -483,6 +726,13 @@ def build_emitter_run_measurements(
                 "outside the run's measured usable passband; nothing was looked at here, "
                 "which is not the same as having looked and heard nothing"
             )
+            if len(frequencies) > 1:
+                missed = [each for each in frequencies if not covered_by[each]]
+                exclusion = (
+                    f"{len(missed)} of the emitter's {len(frequencies)} frequencies lie outside "
+                    "the run's measured usable passband; it may have been on one of them, so "
+                    "hearing nothing on the others bounds nothing"
+                )
         elif not detected and emitter["emission"] == EMISSION_INTERMITTENT:
             usability = USABILITY_ABSENCE_NOT_EVIDENCE
             exclusion = (
@@ -508,11 +758,16 @@ def build_emitter_run_measurements(
             flags.append(FLAG_LEVEL_WHILE_ON)
             if observation is None:
                 flags.append(FLAG_HEARD_BY_ENVELOPE_ONLY)
-        elif burst is not None and observation is not None:
+        elif run_carries_burst and observation is not None:
             # The spectrum found it and the envelope did not: a weak, steady
             # signal. Its level is the window average, which for a carrier is
             # the level; said so that the two kinds can be told apart.
             flags.append(FLAG_LEVEL_WINDOW_AVERAGE)
+        if combined is not None and len(frequencies) > 1:
+            if abs(combined["frequency_hz"] - frequency_hz) > 1.0:
+                flags.append(FLAG_HEARD_ON_FURTHER_FREQUENCY)
+            if len(heard_hz) > 1:
+                flags.append(FLAG_HEARD_ON_SEVERAL_FREQUENCIES)
         if (
             not burst_heard
             and observation is not None
@@ -542,13 +797,7 @@ def build_emitter_run_measurements(
                 "position_accuracy_m": accuracy,
                 "position_sigma_m": position_sigma,
                 "detected": detected,
-                "level_db": (
-                    float(burst["level_db"])
-                    if burst_heard
-                    else observation_level(observation, resolved.level_metric)[0]
-                    if observation is not None
-                    else None
-                ),
+                "level_db": combined["level_db"] if combined is not None else None,
                 "level_metric": resolved.level_metric,
                 "censor_level_db": censor_level,
                 "power_unit": (
@@ -564,8 +813,8 @@ def build_emitter_run_measurements(
                     float(observation["measured_center_hz"]) if observation is not None else None
                 ),
                 "frequency_error_hz": (
-                    float(observation["measured_center_hz"]) - frequency_hz
-                    if observation is not None
+                    float(observation["measured_center_hz"]) - combined["frequency_hz"]
+                    if observation is not None and combined is not None
                     else None
                 ),
                 "occupancy_pct": (
@@ -576,6 +825,14 @@ def build_emitter_run_measurements(
                 ),
                 "capture_start_utc": run.get("capture_start_utc"),
                 "site_id": run.get("site_id"),
+                # The frequency the level comes from first, then the others
+                # the emitter was heard on. One entry for a single frequency.
+                "heard_frequencies": (
+                    [combined["frequency_hz"]]
+                    + [each for each in heard_hz if each != combined["frequency_hz"]]
+                    if combined is not None
+                    else []
+                ),
             }
         )
     return rows
@@ -598,9 +855,9 @@ def write_emitter_run_measurements(
                 censor_level_db, power_unit, calibrated, attribution, attribution_detail,
                 usability, exclusion_reason, quality_flags_json, measured_center_hz,
                 frequency_error_hz, occupancy_pct, persistence, capture_start_utc,
-                site_id, created_at
+                site_id, created_at, heard_frequencies_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?)
+                      ?, ?)
             """,
             (
                 survey_run_id,
@@ -629,6 +886,7 @@ def write_emitter_run_measurements(
                 row["capture_start_utc"],
                 row["site_id"],
                 created,
+                json.dumps(row.get("heard_frequencies") or []),
             ),
         )
     return len(rows)
@@ -730,6 +988,47 @@ def materialise_emitter_measurements(
 # --- solving ----------------------------------------------------------------
 
 
+def _residuals_by_frequency(
+    emitter: dict[str, Any], usable: list[dict[str, Any]], residuals: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """How each of an emitter's frequencies sits against the fitted model.
+
+    Repeaters at one site may differ by a few dB in power and combiner loss.
+    The solve treats them as one transmitter, so that difference shows up as
+    a residual that depends on which frequency a measurement was heard on.
+    Reported, not corrected: with a handful of measurements per frequency a
+    fitted offset would mostly be shadowing. Empty for a single frequency.
+    """
+    frequencies = emitter_frequencies(emitter)
+    if len(frequencies) < 2:
+        return []
+    heard_on: dict[str, float] = {}
+    for item in usable:
+        heard = json.loads(item.get("heard_frequencies_json") or "[]")
+        if heard:
+            heard_on[str(item["survey_run_id"])] = float(heard[0])
+    grouped: dict[float, list[float]] = {each: [] for each in frequencies}
+    for entry in residuals:
+        frequency = heard_on.get(str(entry.get("survey_run_id")))
+        if frequency in grouped and "residual_db" in entry:
+            grouped[frequency].append(float(entry["residual_db"]))
+    summary = []
+    for each in frequencies:
+        values = sorted(grouped[each])
+        middle = len(values) // 2
+        median = (
+            None if not values
+            else values[middle] if len(values) % 2
+            else (values[middle - 1] + values[middle]) / 2.0
+        )
+        summary.append({
+            "frequency_hz": each,
+            "detections": len(values),
+            "residual_median_db": None if median is None else round(median, 2),
+        })
+    return summary
+
+
 def _solve_emitter(
     *,
     emitter: dict[str, Any],
@@ -745,6 +1044,7 @@ def _solve_emitter(
         "emitter_key": emitter["emitter_key"],
         "label": emitter["label"],
         "frequency_hz": float(emitter["frequency_hz"]),
+        "frequencies_hz": emitter_frequencies(emitter),
         "emission": emitter["emission"],
         "solved_at": datetime.now(UTC).isoformat(),
         "method": METHOD,
@@ -811,6 +1111,19 @@ def _solve_emitter(
         diagnostics=result.diagnostics,
         residuals=result.residuals,
     )
+    by_frequency = _residuals_by_frequency(emitter, usable, result.residuals)
+    if by_frequency:
+        row["diagnostics"] = {**row["diagnostics"], "by_frequency": by_frequency}
+        offsets_seen = [
+            entry["residual_median_db"] for entry in by_frequency
+            if entry["residual_median_db"] is not None and entry["detections"] >= 3
+        ]
+        if len(offsets_seen) > 1 and max(offsets_seen) - min(offsets_seen) >= 3.0:
+            row["warnings"].append(
+                "the emitter's frequencies disagree by "
+                f"{max(offsets_seen) - min(offsets_seen):.1f} dB in their median residual; "
+                "transmitters at one place that differ this much in power widen the region"
+            )
     flags: dict[str, int] = {}
     for measurement in usable:
         for flag in json.loads(measurement["quality_flags_json"] or "[]"):
@@ -1081,11 +1394,17 @@ __all__ = [
     "EMISSIONS",
     "EMISSION_CONTINUOUS",
     "EMISSION_INTERMITTENT",
+    "FLAG_HEARD_ON_FURTHER_FREQUENCY",
+    "FLAG_HEARD_ON_SEVERAL_FREQUENCIES",
+    "MAX_EMITTER_FREQUENCIES",
     "STATUS_NO_MEASUREMENTS",
     "USABILITY_ABSENCE_NOT_EVIDENCE",
     "EmitterError",
     "build_emitter_run_measurements",
+    "check_further_frequencies",
+    "combine_readings",
     "connect_emitter_database",
+    "emitter_frequencies",
     "fetch_emitter_measurements",
     "get_emitter",
     "latest_emitter_solutions",
@@ -1093,6 +1412,7 @@ __all__ = [
     "position_sigma_m",
     "materialise_emitter_measurements",
     "remove_emitter",
+    "set_further_frequencies",
     "solve_emitters",
     "summarise_emitter_measurements",
     "upsert_emitter",

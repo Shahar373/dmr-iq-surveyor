@@ -181,11 +181,15 @@ def reference_frequencies(
     center_frequency_hz: float,
     bandwidth_hz: float,
     wanted: int = _REFERENCES_WANTED,
+    avoid_hz: Sequence[float] = (),
 ) -> list[float]:
     """Channels near the target to read the noise from.
 
     Inside the reliably measured part of the capture and clear of the
-    receiver's own DC spike, as the target itself has to be.
+    receiver's own DC spike, as the target itself has to be. `avoid_hz` are
+    other channels known to carry a transmitter (a site's further
+    frequencies, which sit on the same raster a few channels away): a
+    reference within a channel and a half of one is passed over.
     """
     usable = _USABLE_FRACTION_OF_RATE * sample_rate_hz
     found: list[float] = []
@@ -193,6 +197,8 @@ def reference_frequencies(
         candidate = target_hz + step * bandwidth_hz
         offset = candidate - center_frequency_hz
         if abs(offset) > usable - bandwidth_hz / 2.0 or abs(offset) < 1.5 * bandwidth_hz:
+            continue
+        if any(abs(candidate - other) < 1.5 * bandwidth_hz for other in avoid_hz):
             continue
         found.append(candidate)
         if len(found) == wanted:
@@ -279,6 +285,7 @@ class TargetEnvelope:
         sample_rate_hz: float,
         center_frequency_hz: float,
         settings: BurstSettings | None = None,
+        avoid_hz: Sequence[float] = (),
     ) -> None:
         self.settings = settings or BurstSettings()
         self.frequency_hz = float(frequency_hz)
@@ -287,6 +294,7 @@ class TargetEnvelope:
             sample_rate_hz=sample_rate_hz,
             center_frequency_hz=center_frequency_hz,
             bandwidth_hz=self.settings.bandwidth_hz,
+            avoid_hz=avoid_hz,
         )
         probe = ChannelBank(
             sample_rate_hz=sample_rate_hz,
@@ -451,15 +459,26 @@ def summarise_bursts(
 def burst_for_frequency(
     run_settings: dict[str, Any], frequency_hz: float, tolerance_hz: float
 ) -> dict[str, Any] | None:
-    """The burst measurement a run carries for this frequency, if it carries one."""
-    burst = run_settings.get("burst")
-    if not isinstance(burst, dict) or burst.get("schema") != BURST_SCHEMA:
-        return None
-    try:
-        measured = float(burst["frequency_hz"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    return burst if abs(measured - float(frequency_hz)) <= float(tolerance_hz) else None
+    """The burst measurement a run carries for this frequency, if it carries one.
+
+    A run that followed one channel carries it under `burst`. One that
+    followed several (an emitter declared on several frequencies) carries
+    the first there too, and all of them under `bursts`.
+    """
+    further = run_settings.get("bursts")
+    candidates = [run_settings.get("burst"), *(further if isinstance(further, list) else [])]
+    best: dict[str, Any] | None = None
+    best_error = float("inf")
+    for burst in candidates:
+        if not isinstance(burst, dict) or burst.get("schema") != BURST_SCHEMA:
+            continue
+        try:
+            error = abs(float(burst["frequency_hz"]) - float(frequency_hz))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if error <= float(tolerance_hz) and error < best_error:
+            best, best_error = burst, error
+    return best
 
 
 # ---------------------------------------------------------------- a recording

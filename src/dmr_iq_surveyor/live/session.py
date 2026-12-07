@@ -184,6 +184,10 @@ class LiveSettings:
     # is taken while it is on instead of averaged with its silences.
     burst_frequency_hz: float | None = None
     burst_bandwidth_hz: float = 12_500.0
+    # Further channels followed the same way: the other frequencies of an
+    # emitter declared on several (a trunked site's repeaters). Empty, the
+    # default, follows the one channel above and nothing else.
+    burst_further_frequencies_hz: tuple[float, ...] = ()
 
     def travel_limit_m(self) -> float:
         if self.max_window_travel_m is not None:
@@ -266,6 +270,14 @@ class LiveSettings:
                 raise ValueError("burst_bandwidth_hz must be positive")
             if abs(self.burst_frequency_hz - self.center_frequency_hz) >= self.sample_rate_hz / 2:
                 raise ValueError("burst_frequency_hz lies outside the capture")
+        if self.burst_further_frequencies_hz:
+            if self.burst_frequency_hz is None:
+                raise ValueError("burst_further_frequencies_hz needs burst_frequency_hz")
+            for further in self.burst_further_frequencies_hz:
+                if abs(further - self.center_frequency_hz) >= self.sample_rate_hz / 2:
+                    raise ValueError(
+                        f"burst frequency {further / 1e6:.6f} MHz lies outside the capture"
+                    )
 
     def to_device_settings(self) -> DeviceSettings:
         return DeviceSettings(
@@ -442,15 +454,23 @@ class LiveSession:
         # The declared channel's envelope, if one is followed, and where each
         # window sits in time so its bursts can be strung together.
         self._envelope: TargetEnvelope | None = None
+        self._further_envelopes: list[TargetEnvelope] = []
         self._burst_level_offset = 0.0
         self._window_ordinal = 0
         if settings.burst_frequency_hz is not None:
-            self._envelope = TargetEnvelope(
-                frequency_hz=settings.burst_frequency_hz,
-                sample_rate_hz=settings.sample_rate_hz,
-                center_frequency_hz=settings.center_frequency_hz,
-                settings=BurstSettings(bandwidth_hz=settings.burst_bandwidth_hz),
-            )
+            followed = [settings.burst_frequency_hz, *settings.burst_further_frequencies_hz]
+            envelopes = [
+                TargetEnvelope(
+                    frequency_hz=frequency,
+                    sample_rate_hz=settings.sample_rate_hz,
+                    center_frequency_hz=settings.center_frequency_hz,
+                    settings=BurstSettings(bandwidth_hz=settings.burst_bandwidth_hz),
+                    # Another followed channel is a transmitter, not noise.
+                    avoid_hz=[other for other in followed if other != frequency],
+                )
+                for frequency in followed
+            ]
+            self._envelope, self._further_envelopes = envelopes[0], envelopes[1:]
             # Stated over the width the detector integrates, so the number
             # means what `excess_snr_db` means for a carrier.
             detection = band.detection_settings()
@@ -591,6 +611,13 @@ class LiveSession:
             return
         started = time.perf_counter()
         visit.bursts.append(self._envelope.measure(samples, ordinal=self._window_ordinal))
+        if self._further_envelopes:
+            while len(visit.further_bursts) < len(self._further_envelopes):
+                visit.further_bursts.append([])
+            for windows, envelope in zip(
+                visit.further_bursts, self._further_envelopes, strict=True
+            ):
+                windows.append(envelope.measure(samples, ordinal=self._window_ordinal))
         self.stats.burst_windows += 1
         self.stats.burst_seconds_spent += time.perf_counter() - started
 
@@ -1013,6 +1040,27 @@ class LiveSession:
             if self._envelope is not None and visit.bursts
             else None
         )
+        # Every followed channel, the first included, when there are several.
+        bursts = (
+            [
+                burst,
+                *(
+                    summarise_bursts(
+                        windows,
+                        frequency_hz=envelope.frequency_hz,
+                        settings=envelope.settings,
+                        window_seconds=self.settings.window_seconds,
+                        level_offset=self._burst_level_offset,
+                    )
+                    for windows, envelope in zip(
+                        visit.further_bursts, self._further_envelopes, strict=False
+                    )
+                    if windows
+                ),
+            ]
+            if burst is not None and self._further_envelopes
+            else None
+        )
         # `spread` is the furthest window from the centroid, so the road
         # covered is about twice it. Under half the span is a measurement of
         # a spot filed as a stretch (Phase 8, Stage 3.3); written down so the
@@ -1074,6 +1122,7 @@ class LiveSession:
                 # Only for a drive that followed a channel: a run without the
                 # key is read exactly as it always was.
                 **({"burst": burst} if burst is not None else {}),
+                **({"bursts": bursts} if bursts is not None else {}),
             },
             gps_latitude=latitude,
             gps_longitude=longitude,
@@ -1135,6 +1184,7 @@ class LiveSession:
                     ],
                     "near_threshold": detection.get("near_threshold", []),
                     **({"burst": burst} if burst is not None else {}),
+                    **({"bursts": bursts} if bursts is not None else {}),
                     "spread_m": round(spread, 1),
                     "bins_written": self.stats.bins_written,
                     "holds_written": self.stats.holds_written,

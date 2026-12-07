@@ -39,7 +39,11 @@ from dmr_iq_surveyor.capture.probe import (
     ProbeRunner,
     SubprocessProbeRunner,
 )
-from dmr_iq_surveyor.geo.emitters import EMITTER_SHADOWING_CORRELATION_M, solve_emitters
+from dmr_iq_surveyor.geo.emitters import (
+    EMITTER_SHADOWING_CORRELATION_M,
+    combine_readings,
+    solve_emitters,
+)
 from dmr_iq_surveyor.geo.export import to_gpx, to_kml
 from dmr_iq_surveyor.geo.locate import (
     LocateError,
@@ -440,6 +444,14 @@ _LOCATE_PINNED_TUNING = ("center_frequency_hz", "sample_rate_hz")
 _LOCATE_PINNED_ALL = (*_LOCATE_PINNED_TUNING, "if_gain_reduction_db", "lna_state")
 
 
+def _target_frequencies(target: dict[str, Any]) -> list[float]:
+    """Every frequency the Locate target is declared on, its own first."""
+    return [
+        float(target["frequency_hz"]),
+        *(float(each) for each in target.get("further_frequencies_hz") or ()),
+    ]
+
+
 def _target_in_bin(info: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
     """Whether one drive bin heard the Locate target, and how loud.
 
@@ -449,40 +461,75 @@ def _target_in_bin(info: dict[str, Any], target: dict[str, Any]) -> dict[str, An
     the Phase 7 `snr_db` as the fallback a run without it would also use.
     For an intermittent target "not heard" may only mean it was off, and the
     flag says so.
+
+    A target on several frequencies is heard when any of them is, and its
+    level is combined exactly as the measurement will combine it
+    (`geo.emitters.combine_readings`).
     """
-    best = None
-    best_error = float("inf")
-    for level in info.get("levels") or []:
-        error = abs(float(level["frequency_hz"]) - float(target["frequency_hz"]))
-        if error <= float(target["tolerance_hz"]) and error < best_error:
-            best, best_error = level, error
-    # An intermittent target's channel is also followed for bursts; what that
-    # heard counts as `build_emitter_run_measurements` will count it.
-    burst = (
-        burst_for_frequency(
-            {"burst": info.get("burst")}, float(target["frequency_hz"]),
-            float(target["tolerance_hz"]),
+    frequencies = _target_frequencies(target)
+    tolerance = float(target["tolerance_hz"])
+    # An intermittent target's channel is also followed for bursts, and so
+    # is every channel of a target on several frequencies; what that heard
+    # counts as `build_emitter_run_measurements` will count it.
+    follows = target.get("emission") == "intermittent" or len(frequencies) > 1
+    readings: list[dict[str, Any]] = []
+    followed: dict[float, dict[str, Any]] = {}
+    for frequency in frequencies:
+        best = None
+        best_error = float("inf")
+        for level in info.get("levels") or []:
+            error = abs(float(level["frequency_hz"]) - frequency)
+            if error <= tolerance and error < best_error:
+                best, best_error = level, error
+        burst = (
+            burst_for_frequency(
+                {"burst": info.get("burst"), "bursts": info.get("bursts")}, frequency, tolerance
+            )
+            if follows
+            else None
         )
-        if target.get("emission") == "intermittent"
-        else None
-    )
-    burst_heard = (
-        burst is not None and bool(burst.get("detected")) and burst.get("level_db") is not None
-    )
-    heard = best is not None or burst_heard
-    status = {
+        if burst is not None:
+            followed[frequency] = burst
+        if (
+            burst is not None and bool(burst.get("detected"))
+            and burst.get("level_db") is not None
+        ):
+            readings.append({
+                "frequency_hz": frequency,
+                "level_db": float(burst["level_db"]),
+                "level_bins": max(int(burst.get("level_bins") or 0), 1),
+            })
+        elif best is not None:
+            readings.append({
+                "frequency_hz": frequency,
+                "level_db": float(
+                    best["excess_snr_db"] if best.get("excess_snr_db") is not None
+                    else best["snr_db"]
+                ),
+                "level_bins": 0,
+            })
+    combined = combine_readings(readings)
+    heard = combined is not None
+    status: dict[str, Any] = {
         "survey_run_id": info.get("survey_run_id"),
         "heard": heard,
-        "level_db": (
-            round(float(burst["level_db"]), 1) if burst_heard
-            else None if best is None
-            else best["excess_snr_db"] if best.get("excess_snr_db") is not None
-            else best["snr_db"]
-        ),
+        "level_db": round(combined["level_db"], 1) if combined is not None else None,
         "absence_is_evidence": heard or target.get("emission") != "intermittent",
     }
+    if len(frequencies) > 1:
+        # Which of the target's frequencies carried it here: the one the
+        # level is read from first.
+        status["heard_on_hz"] = (
+            [combined["frequency_hz"]]
+            + [each for each in combined["heard_hz"] if each != combined["frequency_hz"]]
+            if combined is not None
+            else []
+        )
+    # The pattern, as measured: nothing here was declared by anyone. Of the
+    # frequency the level came from, or of the target's own when it was not
+    # heard at all.
+    burst = followed.get(combined["frequency_hz"] if combined is not None else frequencies[0])
     if burst is not None:
-        # The pattern, as measured: nothing here was declared by anyone.
         status["burst"] = {
             key: burst.get(key)
             for key in (
@@ -1932,10 +1979,19 @@ class FieldService:
         # sample (`survey.burst`): the drive then hears bursts the spectrum's
         # frames miss, reads the level while the target is on, and learns the
         # pattern instead of being told it. Every other drive is unchanged.
+        #
+        # So is every frequency of a target declared on several (a trunked
+        # site's repeaters), however it is declared: each of them is bursty
+        # on its own, whatever the site is as a whole.
         target = self.locate_active()
-        if target is not None and target.get("emission") == "intermittent":
+        further = (
+            [float(each) for each in target.get("further_frequencies_hz") or ()]
+            if target is not None else []
+        )
+        if target is not None and (target.get("emission") == "intermittent" or further):
             settings.burst_frequency_hz = float(target["frequency_hz"])
             settings.burst_bandwidth_hz = float(target.get("channel_bandwidth_hz") or 12_500.0)
+            settings.burst_further_frequencies_hz = tuple(further)
         settings.validate()
         return settings
 
@@ -2025,9 +2081,10 @@ class FieldService:
             # "stop here to hear it" would then be said of something heard.
             if (latest.get("target") or {}).get("heard"):
                 continue
-            if target is not None and abs(target["frequency_hz"] - frequency) <= target[
-                "tolerance_hz"
-            ]:
+            if target is not None and any(
+                abs(each - frequency) <= target["tolerance_hz"]
+                for each in _target_frequencies(target)
+            ):
                 key = str(target["emitter_key"])
                 sites[key] = max(sites.get(key, -99.0), float(entry["p95_snr_db"]))
         if not sites:
@@ -2181,6 +2238,10 @@ class FieldService:
                         None if target is None else {
                             "emitter_key": target["emitter_key"],
                             "frequency_hz": float(target["frequency_hz"]),
+                            "further_frequencies_hz": [
+                                float(each)
+                                for each in target.get("further_frequencies_hz") or ()
+                            ],
                             "tolerance_hz": float(target["tolerance_hz"]),
                             "emission": target["emission"],
                         }
@@ -2910,10 +2971,11 @@ class FieldService:
         active = self.locate_active()
         if active is None:
             return []
-        frequency = float(active["frequency_hz"])
-        if 12_500.0 <= abs(frequency - center_hz) <= 0.4 * sample_rate_hz:
-            return [frequency]
-        return []
+        return [
+            frequency
+            for frequency in _target_frequencies(active)
+            if 12_500.0 <= abs(frequency - center_hz) <= 0.4 * sample_rate_hz
+        ]
 
     def _remember_locate_gain(self, calibration_path: str) -> dict[str, Any] | None:
         """Store a gain just put in force against the active target's campaign.

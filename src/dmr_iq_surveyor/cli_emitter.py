@@ -29,9 +29,12 @@ from dmr_iq_surveyor.geo.emitters import (
     EMITTER_SHADOWING_CORRELATION_M,
     EmitterError,
     connect_emitter_database,
+    emitter_frequencies,
+    get_emitter,
     list_emitters,
     materialise_emitter_measurements,
     remove_emitter,
+    set_further_frequencies,
     solve_emitters,
     upsert_emitter,
 )
@@ -134,6 +137,57 @@ def emitter_list(database: DatabaseOption = None) -> None:
             emitter["label"],
         )
     console.print(table)
+
+
+@emitter_app.command("frequencies")
+def emitter_frequencies_command(
+    emitter_key: Annotated[str, typer.Argument(help="Emitter to show or change")],
+    database: DatabaseOption = None,
+    also_mhz: Annotated[
+        list[float] | None,
+        typer.Option(
+            "--also-mhz",
+            help=(
+                "A further frequency of the same transmitting place (repeat the option). "
+                "Given at all, the list replaces the one stored"
+            ),
+        ),
+    ] = None,
+    clear: Annotated[
+        bool, typer.Option("--clear", help="Make it a single-frequency emitter again")
+    ] = False,
+) -> None:
+    """Show or set the further frequencies of one emitter.
+
+    For one place that transmits on several frequencies in turn, such as a
+    trunked site's repeaters: a measurement is heard when any of them is.
+    The detector still looks at the whole band it is given; only which
+    observations are read as this emitter changes. With no option, shows
+    what is stored.
+    """
+    if clear and also_mhz:
+        console.print("[bold red]--clear and --also-mhz cannot be given together[/bold red]")
+        raise typer.Exit(code=1)
+    connection = connect_emitter_database(_database(database))
+    try:
+        if clear or also_mhz:
+            emitter = set_further_frequencies(
+                connection, emitter_key, [value * 1e6 for value in also_mhz or []]
+            )
+        else:
+            emitter = get_emitter(connection, emitter_key)
+    except EmitterError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        connection.close()
+    every = emitter_frequencies(emitter)
+    console.print(
+        f"Emitter [bold]{emitter['emitter_key']}[/bold] ({emitter['emission']}): "
+        + ", ".join(f"{value / 1e6:.6f}" for value in every)
+        + " MHz"
+        + (f" -- {len(every)} frequencies, one transmitting place" if len(every) > 1 else "")
+    )
 
 
 @emitter_app.command("remove")

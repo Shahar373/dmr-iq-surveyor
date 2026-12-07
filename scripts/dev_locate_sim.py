@@ -10,6 +10,9 @@ and the GNSS reader replaced at the seams the tests already use.
     python scripts/dev_locate_sim.py                       # continuous carrier
     python scripts/dev_locate_sim.py --burst-on 0.3 --burst-period 4
     python scripts/dev_locate_sim.py --speedup 4 --port 8765
+    # a trunked site: beacons, on one of three frequencies at a time
+    python scripts/dev_locate_sim.py --burst-on 0.12 --burst-period 1.92 \
+        --site-mhz 469.3625,469.5 --rest-seconds 40
 
 Then open http://127.0.0.1:8765/locate and type the printed frequency.
 
@@ -106,6 +109,19 @@ class World:
             return None
         return np.mod(sim_seconds, period) < self.args.burst_on
 
+    def site_frequencies_hz(self) -> list[float]:
+        """The transmitting place's frequencies: the target's, then `--site-mhz`."""
+        further = [float(part) * 1e6 for part in self.args.site_mhz.split(",") if part.strip()]
+        return [self.args.frequency_mhz * 1e6, *further]
+
+    def on_frequency(self, sim_seconds: float) -> int:
+        """Which of the site's frequencies is on the air now: it moves to the
+        next every `--rest-seconds`, as a trunked site's rest channel does."""
+        count = len(self.site_frequencies_hz())
+        if count < 2 or self.args.rest_seconds <= 0:
+            return 0
+        return int(sim_seconds // self.args.rest_seconds) % count
+
 
 class SimulatedRoadReceiver:
     """The gain model of tests/fixtures/simulated_receiver.py (front-end noise
@@ -153,10 +169,14 @@ class SimulatedRoadReceiver:
         base = np.fft.ifft(spectrum * shape)
         base /= np.sqrt(np.mean(np.abs(base) ** 2))
         # A whole number of cycles over the buffer, so it repeats seamlessly.
-        cycles = round((self.target_hz - float(settings.center_frequency_hz)) * size / self.rate)
-        self.carrier = (base * np.exp(2j * np.pi * cycles * np.arange(size) / size)).astype(
-            np.complex64
-        )
+        # One carrier per frequency of the site; only one is on at a time.
+        self.carriers = []
+        for frequency in self.world.site_frequencies_hz():
+            cycles = round((frequency - float(settings.center_frequency_hz)) * size / self.rate)
+            self.carriers.append(
+                (base * np.exp(2j * np.pi * cycles * np.arange(size) / size)).astype(np.complex64)
+            )
+        self.carrier = self.carriers[0]
         self.cursor = 0
         self.delivered = 0
         self.opened_at_sim = self.world.sim_time()
@@ -191,7 +211,10 @@ class SimulatedRoadReceiver:
             * 10 ** (self.noise_db / 10) * gain * CHANNEL_HZ / self.rate
         )
         index = (self.cursor + np.arange(frames)) % self.carrier.size
-        wave = self.carrier[index] * np.float32(math.sqrt(carrier_power))
+        on_air = self.carriers[
+            self.world.on_frequency(self.opened_at_sim + self.delivered / self.rate)
+        ]
+        wave = on_air[index] * np.float32(math.sqrt(carrier_power))
         keyed = self.world.keyed(
             self.opened_at_sim + (self.delivered + np.arange(frames)) / self.rate
         )
@@ -258,6 +281,14 @@ def main() -> None:
     parser.add_argument("--shadow-db", type=float, default=4.0)
     parser.add_argument("--burst-on", type=float, default=0.0, help="seconds on per period")
     parser.add_argument("--burst-period", type=float, default=0.0, help="0 = continuous")
+    parser.add_argument(
+        "--site-mhz", default="",
+        help="further frequencies of the same transmitter, comma-separated: a trunked site",
+    )
+    parser.add_argument(
+        "--rest-seconds", type=float, default=40.0,
+        help="with --site-mhz: how long the site stays on one frequency before the next",
+    )
     parser.add_argument("--work-dir", type=Path, default=None)
     faults = parser.add_argument_group("faults, to see how the page reports them")
     faults.add_argument(

@@ -520,6 +520,7 @@ function renderTargets() {
     const solution = target.latest_solution;
     const parts = [];
     if (target.label) parts.push(escapeHtml(target.label));
+    if (furtherOf(target).length) parts.push(`${num(furtherOf(target).length + 1)} תדרים`);
     parts.push(`${num(target.run_count)} מדידות`);
     if (solution && solution.area_km2_90) parts.push(`${num(formatArea(solution.area_km2_90))} קמ״ר`);
     else if (solution) parts.push("אין אזור עדיין");
@@ -691,6 +692,7 @@ async function chooseTarget(frequencyHz) {
   const known = knownTargetFor(frequencyHz);
   if (!known) {
     payload.emission = S.draft.emission;
+    if (S.draft.further && S.draft.further.length) payload.further_frequencies_hz = S.draft.further;
     payload.channel_bandwidth_hz = S.draft.bandwidth;
     if (S.draft.label) payload.label = S.draft.label;
     if (S.draft.truth) payload.truth = S.draft.truth;
@@ -1013,10 +1015,15 @@ function enterDrive() {
   setHoldSeconds(intermittent ? ([60, 180, 300].includes(chosen) ? chosen : 180) : 60);
   $("#hold-length").hidden = !intermittent;
   $("#drive-note").hidden = !intermittent;
+  const further = furtherOf(S.active).length;
   $("#drive-note").textContent = intermittent
-    ? "יעד לסירוגין: נסיעה שומעת אותו רק אם שידר בדיוק כשעברת. עצירה למדידה במקום אחד תופסת הרבה יותר."
+    ? (further
+      ? `יעד לסירוגין על ${further + 1} תדרים: נשמע בכל פעם שהאתר משדר על אחד מהם. אם הוא שותק, עצירה למדידה במקום אחד תופסת יותר.`
+      : "יעד לסירוגין: נסיעה שומעת אותו רק אם שידר בדיוק כשעברת. עצירה למדידה במקום אחד תופסת הרבה יותר.")
     : "";
-  $("#drive-title").innerHTML = `${num(mhz(S.active.frequency_hz))} MHz · בנסיעה`;
+  $("#drive-title").innerHTML = further
+    ? `${num(mhz(S.active.frequency_hz))} MHz ${num(`+${further}`)} · בנסיעה`
+    : `${num(mhz(S.active.frequency_hz))} MHz · בנסיעה`;
   show("drive");
   holdScreenAwake();
 }
@@ -1164,7 +1171,11 @@ function renderDrive(payload) {
   } else if (last.heard) {
     lastCell.className = "heard";
     $("#hud-last-v").innerHTML = num(`${Math.round(last.level_db)} dB`);
-    $("#hud-last-l").textContent = "נשמע · מדידה אחרונה";
+    // For a target on several frequencies: which of them carried it here.
+    $("#hud-last-l").innerHTML = last.heard_on_hz && last.heard_on_hz.length
+      ? `נשמע ב-${num(mhz(last.heard_on_hz[0]))}`
+        + (last.heard_on_hz.length > 1 ? ` ${num(`+${last.heard_on_hz.length - 1}`)}` : "")
+      : "נשמע · מדידה אחרונה";
   } else if (last.absence_is_evidence) {
     lastCell.className = "silent";
     $("#hud-last-v").textContent = "לא נשמע";
@@ -1500,6 +1511,32 @@ function durationText(seconds) {
   return `${num(seconds < 10 ? seconds.toFixed(1) : Math.round(seconds))} ש׳`;
 }
 
+/* A target declared on several frequencies: one transmitting place whose
+ * transmitters take turns (a trunked site's repeaters). */
+function furtherOf(target) {
+  return (target && target.further_frequencies_hz) || [];
+}
+
+/* "469.3625, 469.5" -> [469362500, 469500000]; null when a part is not a number. */
+function parseFurther(text) {
+  const parts = String(text || "").split(/[\s,;]+/).filter(Boolean);
+  const found = [];
+  for (const part of parts) {
+    const value = Number(part);
+    if (!Number.isFinite(value) || value <= 0) return null;
+    found.push(Math.round(value * 1e6));
+  }
+  return found.sort((a, b) => a - b);
+}
+
+function furtherHint(count, locked) {
+  $("#adv-further-hint").textContent = locked
+    ? "נקבע לקמפיין: מדידה שהקשיבה לפחות תדרים לא אומרת אותו דבר. לשינוי: \"התחל מחדש\"."
+    : (count
+      ? `אתר אחד על ${count + 1} תדרים: מדידה נחשבת "נשמע" אם אחד מהם נשמע. כולם צריכים להיות בטווח של קליטה אחת (עד כ-1.1 MHz זה מזה).`
+      : "לאתר שמשדר לסירוגין על כמה תדרים (למשל Capacity Plus): רשום כאן את שאר תדרי ה-DL שלו, מופרדים בפסיק. ריק = תדר אחד.");
+}
+
 function patternText(burst) {
   if (!burst || !burst.bursts) return "";
   if (burst.on_fraction >= 0.9) return "שידור רציף לאורך כל המדידה";
@@ -1642,9 +1679,17 @@ function setSeg(attribute, value) {
 }
 
 function emissionHint(value) {
+  // A site on several frequencies is never silent as a whole if one of its
+  // transmitters always carries a beacon; then "continuous" is the honest
+  // declaration, and the one that closes the region.
+  const site = (parseFurther($("#adv-further").value) || []).length > 0;
   $("#emission-hint").textContent = value === "intermittent"
-    ? "מקום שבו לא נשמע נשמר אבל לא נחשב: ייתכן שפשוט לא שידר."
-    : "מקום שבו לא נשמע נחשב ראיה, וזה חלק חשוב מהתוצאה.";
+    ? (site
+      ? "מקום שבו האתר לא נשמע נשמר אבל לא נחשב. אם האתר תמיד משדר על אחד התדרים שברשימה (beacon כל כמה שניות), \"רציף\" נותן אזור קטן בהרבה."
+      : "מקום שבו לא נשמע נשמר אבל לא נחשב: ייתכן שפשוט לא שידר.")
+    : (site
+      ? "מקום שבו האתר לא נשמע על אף אחד מהתדרים נחשב ראיה. נכון כשהאתר תמיד משדר על אחד מהם."
+      : "מקום שבו לא נשמע נחשב ראיה, וזה חלק חשוב מהתוצאה.");
 }
 
 function fillAdvanced() {
@@ -1659,6 +1704,9 @@ function fillAdvanced() {
     $("#adv-label").value = active.label || "";
     setSeg("emission", active.emission);
     setSeg("bw", active.channel_bandwidth_hz);
+    $("#adv-further").value = furtherOf(active).map((value) => mhz(value)).join(", ");
+    $("#adv-further").disabled = active.run_count > 0;
+    furtherHint(furtherOf(active).length, active.run_count > 0);
     emissionHint(active.emission);
     $("#adv-center").value = mhz(active.tuning.center_frequency_hz);
     $("#adv-rate").value = String(active.tuning.sample_rate_hz / 1e6);
@@ -1681,6 +1729,9 @@ function fillAdvanced() {
     $("#adv-label").value = S.draft.label || "";
     setSeg("emission", S.draft.emission);
     setSeg("bw", S.draft.bandwidth);
+    $("#adv-further").value = (S.draft.further || []).map((value) => mhz(value)).join(", ");
+    $("#adv-further").disabled = false;
+    furtherHint((S.draft.further || []).length, false);
     emissionHint(S.draft.emission);
     $("#adv-center").value = typed ? mhz(typed - 100000) : "";
     $("#adv-rate").value = "2";
@@ -1784,11 +1835,18 @@ async function saveAdvanced() {
   const typed = parseFrequency();
   const editingActive = active && (!typed || Math.abs(typed - active.frequency_hz) <= 1);
   const truth = truthFromForm();
+  const further = parseFurther($("#adv-further").value);
+  if (further === null) {
+    error.hidden = false;
+    error.textContent = "התדרים הנוספים צריכים להיות מספרים במגה-הרץ, מופרדים בפסיק. למשל: 469.3625, 469.500";
+    return;
+  }
   if (!editingActive) {
     S.draft = {
       label: $("#adv-label").value.trim(),
       emission: pressed("emission") || "continuous",
       bandwidth: Number(pressed("bw") || 12500),
+      further,
       truth,
     };
     back();
@@ -1801,8 +1859,18 @@ async function saveAdvanced() {
   };
   if (active.run_count === 0) {
     payload.channel_bandwidth_hz = Number(pressed("bw"));
-    payload.center_frequency_hz = Math.round(Number($("#adv-center").value) * 1e6);
-    payload.sample_rate_hz = Math.round(Number($("#adv-rate").value) * 1e6);
+    // A changed set of frequencies moves where the receiver has to be
+    // tuned, so the tuning shown is not sent with it: the Pi picks one
+    // that reaches them all.
+    const before = furtherOf(active).map((value) => Math.round(value));
+    const changed = further.length !== before.length
+      || further.some((value, index) => value !== before[index]);
+    if (changed) {
+      payload.further_frequencies_hz = further;
+    } else {
+      payload.center_frequency_hz = Math.round(Number($("#adv-center").value) * 1e6);
+      payload.sample_rate_hz = Math.round(Number($("#adv-rate").value) * 1e6);
+    }
   }
   if (truth) payload.truth = truth;
   try {
@@ -1886,6 +1954,11 @@ function wire() {
   $("#stop").addEventListener("click", stopDrive);
   $("#res-drive").addEventListener("click", startDrive);
   $("#res-refresh").addEventListener("click", requestSolve);
+  $("#adv-further").addEventListener("input", () => {
+    const typed = parseFurther($("#adv-further").value);
+    furtherHint((typed || []).length, false);
+    emissionHint(pressed("emission") || "continuous");
+  });
   $$("[data-emission]").forEach((node) => node.addEventListener("click", () => {
     setSeg("emission", node.dataset.emission);
     emissionHint(node.dataset.emission);

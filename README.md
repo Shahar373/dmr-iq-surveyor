@@ -753,6 +753,20 @@ when the averaged spectrum misses them, and its level is the level while it is o
 pattern. Nothing is decoded. See
 [`docs/phase8-burst-emitter-feasibility.md`](docs/phase8-burst-emitter-feasibility.md), section 10.
 
+One place that transmits on several frequencies in turn, such as a trunked site's repeaters, is
+declared as one emitter with further frequencies. A measurement of it is heard when any of them
+is, says which, and a silence counts only where all of them were looked at:
+
+```bash
+dmr-surveyor geo emitter frequencies site_a --also-mhz 469.3625 --also-mhz 469.500
+dmr-surveyor geo emitter frequencies site_a            # show them
+dmr-surveyor geo emitter frequencies site_a --clear    # one frequency again
+```
+
+The detector is still given only a window to look at; the list changes which observations are
+read as this emitter. On the Locate page the same list is "תדרים נוספים של אותו אתר" in the
+target's settings, and the drive then follows every one of them (section 11 of the same document).
+
 Stops closer together than `--shadowing-correlation-m` (default 500 m) share their shadow fading
 and are counted as less than one independent measurement each. Without this, dense drive data gave
 90 % regions that held the transmitter only 30–50 % of the time in simulation.

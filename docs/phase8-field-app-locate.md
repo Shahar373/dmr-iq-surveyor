@@ -460,6 +460,41 @@ Three things to know in the field:
 - **Silences still do not count.** An intermittent target's region stays open as before (stage B3
   of the study). What changed is that the target is heard much more often, and at the right level.
 
+## 12. A target on several frequencies (2026-12-07)
+
+A trunked site is one place that transmits on several frequencies in turn. Followed on one of
+them it is silent most of the time; declared on all of them it is heard whenever it is on the
+air ([`phase8-burst-emitter-feasibility.md`](phase8-burst-emitter-feasibility.md), section 11).
+
+- **Where**: "תדרים נוספים של אותו אתר (MHz)" in the target's settings, a list separated by
+  commas. For a frequency not yet started the list is kept with the draft and sent when the
+  target starts. `POST /api/locate/target` takes `further_frequencies_mhz` (or `_hz`): absent
+  keeps what is stored, `[]` makes the target one frequency again. `GET /api/locate/targets`
+  and every `active` carry `further_frequencies_hz`.
+- **What the Pi does with it** (`geo.locate.prepare_target`): checks the list (a frequency
+  within tolerance of another of the target's, or of another declared emitter, is refused in
+  words), tunes the receiver to the middle of the set clear of the DC spike, and writes a band
+  profile that covers the whole set, named `target_<key>_site<count>_<checksum>.yaml`. The
+  profile still lists no frequency. A set that does not fit one capture is refused with what
+  one capture reaches (1.1 MHz at 2 MS/s). A list that puts a frequency beside the tuned centre
+  moves the tuning, which is free to move while the campaign holds no runs. Typing one of a
+  target's further frequencies on the home screen as a new target is refused, naming the target
+  it belongs to: two targets on one frequency would make both ambiguous.
+- **Pinned to the campaign**: the list can change only before the campaign's first measurement,
+  like tuning and bandwidth. The field is disabled afterwards and says why; "התחל מחדש" opens a
+  new campaign that keeps the list unless another is given.
+- **The drive** follows every frequency (`LiveSettings.burst_further_frequencies_hz`), whether
+  the target is declared intermittent or continuous. The title reads "469.350 MHz +2", the last
+  measurement "נשמע ב-469.3625" (and "+1" when a second frequency was heard in the same
+  place), the recent-targets chip "3 תדרים". `/api/live` → `target.last_bin.heard_on_hz` lists
+  the frequencies, the one the level was read from first.
+- **Calibration** looks at every frequency of the set that the tuning can see.
+- **Continuous or intermittent** is still the operator's declaration, and the hint under the
+  switch says what it means for a site: intermittent keeps silences out; continuous counts a
+  place where the site was heard on none of its frequencies, which is right when the site is
+  always on the air on one of them. Measured in the study, section 11.3: that declaration is
+  what closes the region.
+
 ### `scripts/dev_locate_sim.py`
 
 Serves the real field app with the three seams the tests already use replaced by a simulation: a
@@ -471,6 +506,9 @@ was found and checked, and it is the quickest way to try a change to the page wi
 
     python scripts/dev_locate_sim.py --speedup 3
     python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20   # a bursty target
+    # a trunked site: beacons on one of three frequencies, moving every 30 s
+    python scripts/dev_locate_sim.py --burst-on 0.12 --burst-period 1.92 \
+        --site-mhz 469.3625,469.5 --rest-seconds 30
 
 Faults can be staged, which is how section 10 was checked: `--no-receiver-for SECONDS` (the
 receiver appears late), `--receiver-fail-after SECONDS` (it stops answering once, mid-drive),

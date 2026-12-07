@@ -33,6 +33,10 @@ channel sample by sample: bursts down to a few milliseconds are heard, the level
 while on whatever the pattern, and the pattern is reported instead of having to be known. The
 last row (waiting for a transmitter that is minutes apart) is unchanged.
 
+**Since section 11 (2026-12-07) a trunked site can be declared as one emitter on several
+frequencies**, heard when any of them is. Where its frequencies are known, the wait is no longer
+for one frequency's turn but for the site, which is on the air every couple of seconds.
+
 So, as the study found it: **feasible for bursts of about a second and longer with the app as it is** (the usability pass
 of the same date put *intermittent* and a 1/3/5-minute hold on the main screens for this), and
 **feasible for shorter bursts after two additive measurement changes** whose prototypes are
@@ -548,7 +552,7 @@ table or command) and each has to show its effect with `scripts/measure_burst_de
 | **B2** channel envelope — *built (section 10)* | for the Locate target only: the power envelope of its channel over every sample, giving on-time, burst length and period per window | bursts down to ~2 ms; the burst pattern itself becomes a measurement | medium: a new pass over the IQ on the Pi (0.009 s/s here, untimed there); needs a proper filter |
 | **B3** absences that count in proportion | an optional per-measurement probability that the emitter transmitted during the dwell (`q`, default 1 = today's continuous behaviour; `intermittent` without it = today's ignored). Set from the dwell and the pattern B1/B2 observed | with stands long enough for q ≥ 0.8: mode error about halved and regions that close again (section 4.4, finding 5). Little below q = 0.5 | medium: touches the solver's likelihood, so `geo calibrate` decides. A q wrong by 0.3 either way kept coverage at 88–97 % here |
 | **B4** the page — *partly built: the measured pattern and the time on the air are shown and spoken* | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
-| **B5** an emitter on several frequencies | an optional list of further frequencies for one declared emitter (a trunked site's repeaters); a measurement is "heard" when any of them is, at the strongest gated level. One frequency = today's behaviour | a site that hops between its repeaters is heard on every pass instead of once in minutes, so it can be declared `continuous` and its regions close (section 1.2) | medium: attribution and the level model change, so `geo calibrate` decides; frequencies wider apart than one capture are out of reach |
+| **B5** an emitter on several frequencies — *built (section 11)* | an optional list of further frequencies for one declared emitter (a trunked site's repeaters); a measurement is "heard" when any of them is, at the strongest gated level. One frequency = today's behaviour | a site that hops between its repeaters is heard on every pass instead of once in minutes, so it can be declared `continuous` and its regions close (section 1.2) | medium: attribution and the level model change, so `geo calibrate` decides; frequencies wider apart than one capture are out of reach |
 
 In general B1 is the first step: it is small, it is where the measured loss is largest for
 bursts of 60 ms and more, and B3's `q` needs the on-fraction it produces. For sparse 30 ms
@@ -597,6 +601,13 @@ beacon pattern from a recording, then B1 and B5, with B3 as the fallback.
     python scripts/measure_burst_detection.py --experiment follow --levels 10,20 --trials 8 \
         --seed 9 --trains 1/1,0.03/0.06,0.03/1.92,0.06/1.92,0.12/1.92,0.48/1.92
     dmr-surveyor geo emitter burst-profile capture.wav --frequency-mhz 469.350 --scan
+    # section 11: a site of four frequencies, as one emitter and as one of its frequencies
+    python scripts/calibrate_burst_emitter.py --scenario closed30 --variants \
+        baseline,one_of_four,site_ignored,site_ignored_2db,site_ignored_4db,site_admitted,site_admitted_2db,site_admitted_4db,site_three_of_four_ignored,site_three_of_four_admitted
+    python scripts/measure_burst_detection.py --experiment follow --levels 1,2,3 --trials 20 \
+        --seed 5 --trains 0.03/1.92
+    python scripts/dev_locate_sim.py --speedup 2 --burst-on 0.12 --burst-period 1.92 \
+        --site-mhz 469.3625,469.5 --rest-seconds 30
     python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20    # the page, on a bursty target
 
 The window and envelope tables use the default seed; `calibrate_burst_emitter.py` uses seed 11 and
@@ -714,9 +725,9 @@ Not solved by this, in the order it will be felt:
 
 - **The site is on one of several frequencies at a time, and Locate follows one.** Hearing the
   site on every pass needs its frequencies as one emitter (stage B5). The scan above is how to
-  learn them; B5 itself is not built.
+  learn them. *Built since: section 11.*
 - **Silences still do not count** for an intermittent target, so regions stay open (stage B3).
-  With B5 the site could be declared continuous instead and B3 would not be needed.
+  With B5 the site can be declared continuous instead and B3 is not needed (section 11.3).
 - **Moving and weak.** While driving, a signal within a few dB of the gate fades under it for
   part of the time, and the level over what remains reads high; by the arithmetic of Rayleigh
   fading about +1 dB at 10 dB and +2 dB at 6 dB, not measured here. Standing still it does not
@@ -727,3 +738,142 @@ Not solved by this, in the order it will be felt:
 - **The Pi.** The cost is small on a desktop and unmeasured on the target hardware.
 - **Real signals.** Everything in 10.3 is synthetic. The first real recording put through
   `burst-profile` is the test that counts.
+
+## 11. Built: one emitter on several frequencies (2026-12-07)
+
+Stage B5. The owner asked for it after section 10: the site's downlink is heard, but on one of
+several frequencies at a time, and a target was one frequency.
+
+### 11.1 What it is
+
+An emitter may now carry **further frequencies** beside its own. It is still one emitter with
+one key, one campaign and one region: one transmitting *place* whose transmitters take turns.
+
+- **Declared**, never found for the operator: `geo emitter frequencies KEY --also-mhz F ...`
+  from the command line, "תדרים נוספים של אותו אתר" in the target's settings on the Locate
+  page, `further_frequencies_mhz` on `POST /api/locate/target`. Stored in a new table,
+  `emitter_frequencies`; an emitter with no row there is what every emitter was. At most 12.
+  The way to learn a site's frequencies without being told them is `burst-profile --scan` on a
+  recording (section 10.2). Discovery before reference holds: the detector is given a window to
+  look at and thresholds, never the list.
+- **Measured** (`geo.emitters.build_emitter_run_measurements`): each frequency is read as a
+  single-frequency emitter's is, from the averaged spectrum and, where the run followed it, from
+  its envelope. The emitter is *heard* when any of them is. The measurement says which
+  (`heard_frequencies_json`, new column; flags `heard_on_further_frequency`,
+  `heard_on_several_frequencies`; the words in `attribution_detail`).
+- **Its level** when heard on more than one frequency in the same dwell: the levels read while
+  on are pooled, each weighted by the time it was read over. Section 7 said "the strongest";
+  that was changed before it was built. The largest of several noisy readings reads high, and by
+  more the more frequencies happened to be heard: for readings that scatter by 2 dB, about
+  +1.1 dB for two and +1.7 dB for three (the expected maximum of independent normal readings;
+  arithmetic, not a measurement). A pooled level has no such bias. Window averages are used only when no
+  envelope heard anything, and then the strongest of them, since an average over silences reads
+  low and the highest is the least wrong.
+- **A silence** of an emitter declared continuous counts only if *every* one of its frequencies
+  lay inside the run's measured passband. Otherwise the site may have been on the one that was
+  not looked at, and the row is `not_covered`, with the count in its reason.
+- **Followed live**: a Locate drive follows every frequency of such a target sample by sample,
+  whether the target is declared intermittent or continuous, because each frequency of a site
+  is bursty on its own whatever the site is as a whole. A run carries all of them under
+  `settings_json["bursts"]`, the target's own also under `"burst"` as before. Reference channels
+  for the noise keep a channel and a half clear of the site's other frequencies, which sit on
+  the same raster a few channels away.
+- **One capture**: the receiver is tuned to the middle of the frequencies, moved by the fewest
+  6.25 kHz steps that keep each of them 62.5 kHz clear of the DC spike. The generated band
+  profile covers from 250 kHz under the lowest to 250 kHz over the highest. At 2 MS/s that
+  reaches frequencies up to **1.1 MHz apart**; a wider site is refused with that number, and
+  needs a higher sample rate or the outermost frequencies left out.
+- **Pinned to the campaign**, like tuning and bandwidth: the set can change only while the
+  campaign holds no runs. A measurement that listened on fewer frequencies does not say the
+  same thing as one that listened on all of them. After that: "התחל מחדש".
+- **Residuals per frequency** in the solve's diagnostics (`by_frequency`), and a warning when
+  frequencies with three detections or more disagree by 3 dB or more in their median residual.
+  Reported, not corrected: with a handful of measurements per frequency a fitted offset would
+  mostly be shadowing.
+
+Nothing existing changed: no table or column was altered, a single-frequency emitter takes the
+same path with one entry and gives the same rows, and no command lost or changed an argument.
+
+### 11.2 Tried
+
+`scripts/dev_locate_sim.py --burst-on 0.12 --burst-period 1.92 --site-mhz 469.3625,469.5
+--rest-seconds 30`: a site that beacons on one of three frequencies and moves to the next every
+30 s. Declared on its three frequencies, the target was heard in **13 of 14** places along the
+drive, each time on whichever frequency the site was on (the page says "נשמע ב-469.3625"), and
+in a hold on all three. On the first frequency alone the same site is on the air a third of
+the time.
+
+Following costs about 8–20 ms per channel per second of IQ on a desktop core, in proportion to
+the number of frequencies: 4 frequencies about 30–80 ms, 8 about 160 ms on a loaded machine.
+The Pi is not timed. `stats.burst_seconds_spent / stats.burst_windows` says what a drive spent;
+if it approaches a second the stream falls behind, and a site of many frequencies is where that
+would show first.
+
+### 11.3 Measured: what it gains, and what repeaters that differ cost
+
+`scripts/calibrate_burst_emitter.py --scenario closed30` (30 stops inside and outside the range,
+the only layout here whose regions close), 40 campaigns per row, each row from the same seed.
+A site of four frequencies, on each a quarter of the time. "Spread" is the standard deviation
+of the four transmitters' fixed level offsets.
+
+| how the site is declared | campaigns that gave a region | of them closed | places heard | mode error, median (p90) | truth inside the 90 % region |
+|---|---:|---:|---:|---:|---:|
+| a continuous carrier, for reference | 40 / 40 | 18 | 8.6 | 1.0 km (2.5) | 93 % |
+| **one** of its four frequencies, intermittent (before this section) | 15 / 40 | 0 | 2.4 | 3.0 km (10.9) | 93 % |
+| all four as one emitter, intermittent | 40 / 40 | 0 | 8.6 | 2.4 km (13.0) | 90 % |
+| ... transmitters 2 dB apart | 39 / 40 | 0 | 7.7 | 3.1 km (12.1) | 87 % |
+| ... transmitters 4 dB apart | 39 / 40 | 0 | 7.2 | 3.3 km (11.5) | 85 % |
+| all four as one emitter, **continuous** | 40 / 40 | 18 | 8.6 | 1.0 km (2.5) | 93 % |
+| ... transmitters 2 dB apart | 40 / 40 | 18 | 7.7 | 1.0 km (2.8) | 95 % |
+| ... transmitters 4 dB apart | 40 / 40 | 18 | 7.2 | 1.2 km (2.8) | 93 % |
+| three of the four declared, intermittent | 37 / 40 | 0 | 5.8 | 2.7 km (17.0) | 81 % |
+| three of the four declared, continuous | 40 / 40 | 12 | 5.8 | 1.3 km (3.3) | 93 % |
+
+What it says:
+
+- **Followed on one frequency of four, most campaigns give nothing.** 25 of 40 ended
+  `insufficient_evidence`: 2.4 places heard out of 30. As one emitter every campaign gives a
+  region.
+- **Declared continuous, the site is as good as a continuous carrier**: the same mode error,
+  the same closed regions. That is the gain section 1.2 expected, and it needs the site to be on
+  the air on *some* declared frequency whenever the receiver is in range.
+- **Transmitters that differ by 2–4 dB cost little where silences count** (1.0 → 1.2 km, coverage
+  held) and more where they do not: detections alone, already the weakest evidence, fell to
+  85–87 % coverage against the 90 % they claim. Another reason to declare a complete site
+  continuous.
+- **A frequency left out is tolerated here**: three of four declared, continuous, kept coverage at
+  93 % with a larger region and fewer closed. A quarter of the in-range silences were false
+  and the estimator absorbed them. That agrees with section 4.4 (false silences up to about one
+  in five cost little); it would not hold with half the frequencies missing.
+- A drive along one arc (`drive40`) does not tell the rows apart: 2.5–4.2 km for every one of
+  them, the continuous carrier included, and no region closed. What limits that layout is its
+  geometry. What does change there is how many bins hear the site: 7.8 of 40 on one frequency,
+  28 as one emitter.
+
+**A silence of a followed run claims no more than it should.** A non-detection is entered as "the
+level here was under 1.8 dB" (the detector's gate on the excess scale). For that to be true of a
+site heard only by its envelopes, the envelope has to hear a beacon at that level. It does:
+30 ms every 1.92 s at on-levels of 1, 2 and 3 dB was heard in 20 of 20 drive bins and 20 of 20
+holds, reading +0.7, +0.3 and +0.2 dB high (`--experiment follow`, standing still, no fading).
+
+### 11.4 How to use it, and what is still open
+
+1. Find the site's frequencies: a few minutes of IQ standing where the first frequency is
+   heard, then `burst-profile --scan`. Channels with the same kind of bursts, taking turns, are
+   the site's.
+2. Enter them in the target's settings before the first measurement of a campaign (or start
+   the campaign over). Keep **intermittent** at first.
+3. When the page hears the site in nearly every place within range, the list is complete
+   enough and the site is on the air all the time: declare it **continuous** and start the
+   campaign over. That is what closes the region.
+
+Still open:
+
+- **Whether this site beacons all the time** is taken from public descriptions of Capacity Plus
+  (section 1.2, weak). The first drive with the frequencies declared answers it: a site that
+  does is heard in every bin near it.
+- **Frequencies more than 1.1 MHz apart** do not fit one capture at 2 MS/s.
+- **The Pi's CPU** with several followed channels (11.2).
+- **Per-frequency level offsets** are reported, not fitted (11.1).
+- **Fading while moving** is in none of these numbers: section 10.4 applies to each frequency.
+- **Real signals.** As in section 10, everything here is synthetic.

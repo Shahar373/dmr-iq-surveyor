@@ -24,6 +24,8 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+import zlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,8 +36,10 @@ from dmr_iq_surveyor.geo.emitters import (
     DEFAULT_TOLERANCE_HZ,
     EMISSION_CONTINUOUS,
     EmitterError,
+    check_further_frequencies,
     connect_emitter_database,
     list_emitters,
+    set_further_frequencies,
     upsert_emitter,
 )
 from dmr_iq_surveyor.survey.profiles import load_band_profile
@@ -58,6 +62,11 @@ LOCATE_WINDOW_HALF_WIDTH_HZ = 250_000.0
 # one 12.5 kHz channel of the DC spike.
 _USABLE_FRACTION_OF_RATE = 0.4
 _DC_GUARD_HZ = 12_500.0
+# A target on several frequencies is tuned to the middle of them, moved just
+# far enough that none sits this close to the receiver's DC spike: clear of
+# the spike for a channel up to 50 kHz wide, and of the reference channels
+# the burst measurement reads its noise from.
+_SITE_DC_CLEARANCE_HZ = 62_500.0
 
 CAMPAIGN_PREFIX = "loc-"
 
@@ -118,14 +127,44 @@ def target_key(frequency_hz: float) -> str:
     return f"f{hertz // 1_000_000}_{hertz % 1_000_000:06d}"
 
 
-def auto_tuning(frequency_hz: float) -> tuple[float, float]:
-    """(centre, sample rate) for a target: 100 kHz below it, at 2 MS/s."""
+def auto_tuning(
+    frequency_hz: float, further_frequencies_hz: Sequence[float] = ()
+) -> tuple[float, float]:
+    """(centre, sample rate) for a target: 100 kHz below it, at 2 MS/s.
+
+    A target on several frequencies is tuned to the middle of them instead,
+    moved by the fewest 6.25 kHz steps that keep every one of them clear of
+    the receiver's DC spike.
+    """
     hertz = _whole_hertz(frequency_hz)
-    centre = round((hertz - LOCATE_CENTRE_OFFSET_HZ) / 1_000.0) * 1_000.0
-    return float(centre), LOCATE_SAMPLE_RATE_HZ
+    if not further_frequencies_hz:
+        centre = round((hertz - LOCATE_CENTRE_OFFSET_HZ) / 1_000.0) * 1_000.0
+        return float(centre), LOCATE_SAMPLE_RATE_HZ
+    every = [float(hertz), *(float(_whole_hertz(each)) for each in further_frequencies_hz)]
+    middle = round((min(every) + max(every)) / 2.0 / 1_000.0) * 1_000.0
+    for step in range(0, 400):
+        for sign in (-1.0, 1.0):
+            centre = middle + sign * step * 6_250.0
+            if all(abs(each - centre) >= _SITE_DC_CLEARANCE_HZ for each in every):
+                return float(centre), LOCATE_SAMPLE_RATE_HZ
+    return float(middle), LOCATE_SAMPLE_RATE_HZ  # refused by `check_tuning`, with the reason
 
 
-def check_tuning(frequency_hz: float, centre_hz: float, sample_rate_hz: float) -> None:
+def frequency_window(
+    frequency_hz: float, further_frequencies_hz: Sequence[float] = ()
+) -> tuple[float, float]:
+    """What the generated band profile covers: 250 kHz either side of the target's
+    frequencies."""
+    every = [float(frequency_hz), *(float(each) for each in further_frequencies_hz)]
+    return min(every) - LOCATE_WINDOW_HALF_WIDTH_HZ, max(every) + LOCATE_WINDOW_HALF_WIDTH_HZ
+
+
+def check_tuning(
+    frequency_hz: float,
+    centre_hz: float,
+    sample_rate_hz: float,
+    further_frequencies_hz: Sequence[float] = (),
+) -> None:
     """Refuse a tuning that would not measure the whole profile window.
 
     The window is what the generated band profile asks the detector to
@@ -138,20 +177,29 @@ def check_tuning(frequency_hz: float, centre_hz: float, sample_rate_hz: float) -
     if not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0:
         raise LocateError("the sample rate must be a positive number of samples per second")
     usable = _USABLE_FRACTION_OF_RATE * sample_rate_hz
-    low = frequency_hz - LOCATE_WINDOW_HALF_WIDTH_HZ
-    high = frequency_hz + LOCATE_WINDOW_HALF_WIDTH_HZ
+    low, high = frequency_window(frequency_hz, further_frequencies_hz)
     if low < centre_hz - usable or high > centre_hz + usable:
+        if further_frequencies_hz:
+            reach = 2.0 * usable - 2.0 * LOCATE_WINDOW_HALF_WIDTH_HZ
+            raise LocateError(
+                f"the target's frequencies span {(high - low) / 1e6 - 0.5:.4f} MHz; one capture "
+                f"at {sample_rate_hz / 1e6:g} MS/s centred at {centre_hz / 1e6:.6f} MHz measures "
+                f"{(centre_hz - usable) / 1e6:.6f}-{(centre_hz + usable) / 1e6:.6f} MHz reliably "
+                f"and so reaches frequencies at most {reach / 1e6:.2f} MHz apart. Leave out the "
+                "frequencies furthest away, or raise the sample rate"
+            )
         raise LocateError(
             f"a capture centred at {centre_hz / 1e6:.6f} MHz at {sample_rate_hz / 1e6:g} MS/s "
             f"measures {(centre_hz - usable) / 1e6:.6f}-{(centre_hz + usable) / 1e6:.6f} MHz "
             f"reliably, which does not cover {low / 1e6:.6f}-{high / 1e6:.6f} MHz around the "
             "target; move the centre closer or raise the sample rate"
         )
-    if abs(frequency_hz - centre_hz) < _DC_GUARD_HZ:
-        raise LocateError(
-            "the target would sit on the receiver's DC spike at the tuned centre; "
-            f"keep the centre at least {_DC_GUARD_HZ / 1e3:g} kHz away from it"
-        )
+    for each in (frequency_hz, *further_frequencies_hz):
+        if abs(float(each) - centre_hz) < _DC_GUARD_HZ:
+            raise LocateError(
+                "the target would sit on the receiver's DC spike at the tuned centre; "
+                f"keep the centre at least {_DC_GUARD_HZ / 1e3:g} kHz away from it"
+            )
 
 
 def check_bandwidth(bandwidth_hz: float) -> float:
@@ -170,7 +218,10 @@ def default_tolerance_hz(bandwidth_hz: float) -> float:
 
 
 def band_profile_mapping(
-    key: str, frequency_hz: float, bandwidth_hz: float = DEFAULT_CHANNEL_BANDWIDTH_HZ
+    key: str,
+    frequency_hz: float,
+    bandwidth_hz: float = DEFAULT_CHANNEL_BANDWIDTH_HZ,
+    further_frequencies_hz: Sequence[float] = (),
 ) -> dict[str, Any]:
     """The band profile a target's drives are analysed with.
 
@@ -178,12 +229,17 @@ def band_profile_mapping(
     channel scales every width-like value by the same factor and leaves the
     SNR gates alone: the detector should judge a 25 kHz carrier by the same
     signal-to-noise as a 12.5 kHz one, only over its own width.
+
+    For a target on several frequencies the window runs from 250 kHz under
+    the lowest to 250 kHz over the highest. It still names no frequency:
+    where to look, never what to find.
     """
     hertz = _whole_hertz(frequency_hz)
     bandwidth = check_bandwidth(bandwidth_hz)
     scale = bandwidth / DEFAULT_CHANNEL_BANDWIDTH_HZ
-    low = int(hertz - LOCATE_WINDOW_HALF_WIDTH_HZ)
-    high = int(hertz + LOCATE_WINDOW_HALF_WIDTH_HZ)
+    further = [_whole_hertz(each) for each in further_frequencies_hz]
+    window = frequency_window(hertz, further)
+    low, high = int(window[0]), int(window[1])
     detection = dict(_DETECTION)
     comparison = dict(_COMPARISON)
     rasters = [12500, 6250]
@@ -196,9 +252,11 @@ def band_profile_mapping(
         )
         rasters = [int(bandwidth), int(bandwidth / 2)]
     return {
-        "name": profile_name(key, bandwidth),
+        "name": profile_name(key, bandwidth, further),
         "label": (
-            f"Locate {hertz / 1e6:.6f} MHz, {bandwidth / 1e3:g} kHz channel: "
+            f"Locate {hertz / 1e6:.6f} MHz"
+            + (f" and {len(further)} further frequencies" if further else "")
+            + f", {bandwidth / 1e3:g} kHz channel: "
             f"{low / 1e6:.6f}-{high / 1e6:.6f} MHz, generated by the field app"
         ),
         "start_frequency_hz": low,
@@ -211,12 +269,25 @@ def band_profile_mapping(
     }
 
 
-def profile_name(key: str, bandwidth_hz: float = DEFAULT_CHANNEL_BANDWIDTH_HZ) -> str:
-    """`target_<key>`, plus `_bw25k` / `_bw50k` for a wider channel."""
+def profile_name(
+    key: str,
+    bandwidth_hz: float = DEFAULT_CHANNEL_BANDWIDTH_HZ,
+    further_frequencies_hz: Sequence[float] = (),
+) -> str:
+    """`target_<key>`, plus `_bw25k` / `_bw50k` for a wider channel.
+
+    A target on several frequencies adds `_site<count>_<checksum of the
+    set>`: its window depends on the set, and a profile once written is never
+    rewritten.
+    """
     bandwidth = float(bandwidth_hz)
-    if bandwidth == DEFAULT_CHANNEL_BANDWIDTH_HZ:
-        return f"target_{key}"
-    return f"target_{key}_bw{bandwidth / 1e3:g}k"
+    name = f"target_{key}"
+    if bandwidth != DEFAULT_CHANNEL_BANDWIDTH_HZ:
+        name += f"_bw{bandwidth / 1e3:g}k"
+    if further_frequencies_hz:
+        listed = ",".join(str(_whole_hertz(each)) for each in sorted(further_frequencies_hz))
+        name += f"_site{len(further_frequencies_hz) + 1}_{zlib.crc32(listed.encode()):08x}"
+    return name
 
 
 def write_band_profile(
@@ -224,6 +295,7 @@ def write_band_profile(
     key: str,
     frequency_hz: float,
     bandwidth_hz: float = DEFAULT_CHANNEL_BANDWIDTH_HZ,
+    further_frequencies_hz: Sequence[float] = (),
 ) -> Path:
     """Write a target's band profile once, and return its path.
 
@@ -232,7 +304,7 @@ def write_band_profile(
     campaign is analysed with halfway through.
     """
     directory = Path(output_root).expanduser().resolve() / "bands"
-    path = directory / f"{profile_name(key, bandwidth_hz)}.yaml"
+    path = directory / f"{profile_name(key, bandwidth_hz, further_frequencies_hz)}.yaml"
     if not path.is_file():
         directory.mkdir(parents=True, exist_ok=True)
         header = (
@@ -241,7 +313,7 @@ def write_band_profile(
             "# no protocol. Do not edit: runs already measured name this file.\n"
         )
         text = header + yaml.safe_dump(
-            band_profile_mapping(key, frequency_hz, bandwidth_hz),
+            band_profile_mapping(key, frequency_hz, bandwidth_hz, further_frequencies_hz),
             sort_keys=False, allow_unicode=True,
         )
         temporary = path.with_suffix(".yaml.tmp")
@@ -375,6 +447,17 @@ def _resolve_emitter(
                 "this target. Two targets that close would make every observation between "
                 "them ambiguous; pick that one, or remove it first (`geo emitter remove`)"
             )
+        for theirs in emitter.get("further_frequencies_hz") or ():
+            if abs(float(theirs) - hertz) <= reach:
+                # One of another target's own frequencies: the same place,
+                # already being located under that target.
+                raise LocateError(
+                    f"{float(theirs) / 1e6:.6f} MHz is one of the frequencies of the target at "
+                    f"{float(emitter['frequency_hz']) / 1e6:.6f} MHz "
+                    f"({emitter['emitter_key']!r}). Pick that target; it is heard on this "
+                    "frequency too. To locate this frequency on its own, take it off that "
+                    "target's list first"
+                )
 
     def given(name: str, fallback: Any) -> Any:
         return payload[name] if payload.get(name) is not None else fallback
@@ -422,6 +505,31 @@ def _resolve_emitter(
         raise LocateError(str(exc)) from exc
 
 
+def _requested_further(given: dict[str, Any], hertz: int) -> list[float] | None:
+    """The further frequencies a payload asks for, in whole hertz; None when it says nothing.
+
+    `further_frequencies_hz` or `further_frequencies_mhz`, a list. An empty
+    list makes the target a single frequency again.
+    """
+    if given.get("further_frequencies_hz") is not None:
+        values, scale = given["further_frequencies_hz"], 1.0
+    elif given.get("further_frequencies_mhz") is not None:
+        values, scale = given["further_frequencies_mhz"], 1e6
+    else:
+        return None
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise LocateError("the further frequencies must be a list of numbers")
+    found: list[float] = []
+    for value in values:
+        try:
+            each = float(_whole_hertz(float(value) * scale))
+        except (TypeError, ValueError) as exc:
+            raise LocateError("the further frequencies must be a list of numbers") from exc
+        if each != float(hertz) and each not in found:
+            found.append(each)
+    return sorted(found)
+
+
 def _latest_row(connection: sqlite3.Connection, emitter_key: str) -> dict[str, Any] | None:
     row = connection.execute(
         "SELECT * FROM locate_targets WHERE emitter_key = ? ORDER BY generation DESC LIMIT 1",
@@ -455,13 +563,18 @@ def prepare_target(
     `payload` may carry `label`, `emission`, `tolerance_hz`, `truth`
     (`{latitude, longitude, source}`, or `{}` to clear it),
     `channel_bandwidth_hz` (12500, 25000 or 50000), `center_frequency_hz` /
-    `sample_rate_hz` (an operator tuning), and `start_over` (open the next
-    campaign for this target instead of resuming the latest one).
+    `sample_rate_hz` (an operator tuning), `further_frequencies_mhz` (the
+    other frequencies of the same transmitting place, see
+    `geo.emitters.set_further_frequencies`; absent keeps those stored), and
+    `start_over` (open the next campaign for this target instead of resuming
+    the latest one).
 
     A resumed campaign keeps its tuning, bandwidth and gain. A different
-    tuning or bandwidth is accepted only while the campaign holds no runs:
-    levels measured through two of either are not comparable. Every such
-    refusal is made before anything is written.
+    tuning, bandwidth or set of frequencies is accepted only while the
+    campaign holds no runs: levels measured through two tunings or
+    bandwidths are not comparable, and a measurement that listened on fewer
+    frequencies does not say the same thing as one that listened on all.
+    Every such refusal is made before anything is written.
     """
     given = dict(payload or {})
     hertz = _whole_hertz(frequency_hz)
@@ -492,6 +605,13 @@ def prepare_target(
         latest = _latest_row(connection, key_for_new) if orphan is not None else None
     resuming = latest is not None and not start_over
     frequency = float(known["frequency_hz"]) if known else float(hertz)
+    stored_further = [float(each) for each in (known or {}).get("further_frequencies_hz") or []]
+    requested_further = _requested_further(given, round(frequency))
+    further = stored_further if requested_further is None else requested_further
+    further_changed = requested_further is not None and requested_further != [
+        float(round(each)) for each in stored_further
+    ]
+    retuned_for_set = False
 
     if resuming:
         assert latest is not None
@@ -499,6 +619,25 @@ def prepare_target(
         bandwidth = float(latest["channel_bandwidth_hz"])
         centre = float(given.get("center_frequency_hz") or latest["center_frequency_hz"])
         rate = float(given.get("sample_rate_hz") or latest["sample_rate_hz"])
+        if further_changed:
+            _refuse_change_with_runs(
+                connection, campaign, "set of frequencies",
+                f"{len(stored_further) + 1} frequency(ies)",
+            )
+            if not wants_tuning:
+                # No runs yet, so the tuning is free to follow the new set
+                # where the one in force does not reach it, or leaves one of
+                # its frequencies beside the receiver's DC spike.
+                try:
+                    check_tuning(frequency, centre, rate, further)
+                    crowded = any(
+                        abs(each - centre) < _SITE_DC_CLEARANCE_HZ for each in further
+                    )
+                except LocateError:
+                    crowded = True
+                if crowded:
+                    centre, rate = auto_tuning(frequency, further)
+                    retuned_for_set = True
         tuning_changed = (centre, rate) != (
             float(latest["center_frequency_hz"]), float(latest["sample_rate_hz"])
         )
@@ -511,7 +650,8 @@ def prepare_target(
                 f"{float(latest['center_frequency_hz']) / 1e6:.6f} MHz, "
                 f"{float(latest['sample_rate_hz']) / 1e6:g} MS/s",
             )
-            check_tuning(frequency, centre, rate)
+        if tuning_changed or further_changed:
+            check_tuning(frequency, centre, rate, further)
         if bandwidth_changed:
             _refuse_change_with_runs(
                 connection, campaign, "channel bandwidth", f"{bandwidth / 1e3:g} kHz"
@@ -523,10 +663,10 @@ def prepare_target(
         bandwidth = requested_bandwidth or (
             float(latest["channel_bandwidth_hz"]) if latest else DEFAULT_CHANNEL_BANDWIDTH_HZ
         )
-        auto_centre, auto_rate = auto_tuning(frequency)
+        auto_centre, auto_rate = auto_tuning(frequency, further)
         centre = float(given.get("center_frequency_hz") or auto_centre)
         rate = float(given.get("sample_rate_hz") or auto_rate)
-        check_tuning(frequency, centre, rate)
+        check_tuning(frequency, centre, rate, further)
         campaign = campaign_id_for(key_for_new, generation)
         if campaign_run_count(connection, campaign):
             # A campaign id the operator used by hand for something else.
@@ -534,6 +674,27 @@ def prepare_target(
                 f"campaign {campaign!r} already holds runs that this target did not write; "
                 "rename that campaign's runs or remove this target's key clash first"
             )
+
+    if requested_further is not None:
+        if given.get("tolerance_hz") is not None:
+            tolerance_to_be = float(given["tolerance_hz"])
+        elif known is None or bandwidth != (
+            float(latest["channel_bandwidth_hz"]) if latest else DEFAULT_CHANNEL_BANDWIDTH_HZ
+        ):
+            # As `_resolve_emitter` will decide it below.
+            tolerance_to_be = default_tolerance_hz(bandwidth)
+        else:
+            tolerance_to_be = float(known["tolerance_hz"])
+        try:
+            further = check_further_frequencies(
+                connection,
+                emitter_key=key_for_new,
+                frequency_hz=frequency,
+                tolerance_hz=tolerance_to_be,
+                frequencies_hz=further,
+            )
+        except EmitterError as exc:
+            raise LocateError(str(exc)) from exc
 
     # Every refusal above is made; from here on, write.
     #
@@ -553,7 +714,12 @@ def prepare_target(
         ),
     )
     key = str(emitter["emitter_key"])
-    profile = write_band_profile(output_root, key, frequency, bandwidth)
+    if requested_further is not None:
+        try:
+            set_further_frequencies(connection, key, further)
+        except EmitterError as exc:
+            raise LocateError(str(exc)) from exc
+    profile = write_band_profile(output_root, key, frequency, bandwidth, further)
     now = _now()
     if resuming:
         connection.execute(
@@ -565,7 +731,7 @@ def prepare_target(
             WHERE campaign_id = ?
             """,
             (centre, rate, bandwidth, str(profile), now, int(tuning_changed),
-             TUNING_OPERATOR, campaign),
+             TUNING_AUTO if retuned_for_set else TUNING_OPERATOR, campaign),
         )
     else:
         connection.execute(
@@ -643,9 +809,20 @@ def describe_target(connection: sqlite3.Connection, campaign_id: str) -> dict[st
         """,
         (emitter["emitter_id"], campaign_id),
     ).fetchone()
+    further = [
+        float(row[0])
+        for row in connection.execute(
+            "SELECT frequency_hz FROM emitter_frequencies WHERE emitter_id = ? "
+            "ORDER BY frequency_hz",
+            (emitter["emitter_id"],),
+        )
+    ]
     return {
         "emitter_key": target["emitter_key"],
         "frequency_hz": float(target["frequency_hz"]),
+        # The other frequencies of the same transmitting place, if any were
+        # declared; a measurement is heard when any of them is.
+        "further_frequencies_hz": further,
         "label": emitter["label"],
         "emission": emitter["emission"],
         "tolerance_hz": float(emitter["tolerance_hz"]),
@@ -712,6 +889,7 @@ __all__ = [
     "check_tuning",
     "connect_locate_database",
     "default_tolerance_hz",
+    "frequency_window",
     "describe_target",
     "list_targets",
     "prepare_target",

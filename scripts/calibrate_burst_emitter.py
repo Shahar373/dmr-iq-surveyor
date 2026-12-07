@@ -16,6 +16,10 @@ measurements, and this script applies each to the simulated campaigns of
                            into the solver's censored term for this run only
   dilution     a level read low by a random amount (bias and spread in dB),
                as when a burst fills part of a measurement window
+  repeaters    the emitter is a site of several transmitters at one place,
+               one frequency each, and a stop hears whichever was keyed. Each
+               has its own fixed level offset (power, combiner loss), drawn
+               once per campaign with this spread in dB
 
 Every variant of a scenario is drawn from the same seed, so rows differ only
 by the treatment.
@@ -82,6 +86,8 @@ class Treatment:
     told: float | None = None   # soft only: the q the solver is told (default: intercept)
     bias_db: float = 0.0        # dilution: mean of the level error (negative reads low)
     spread_db: float = 0.0      # dilution: its standard deviation
+    repeaters: int = 1          # transmitters at the site, one frequency each
+    repeater_spread_db: float = 0.0  # standard deviation of their level offsets
 
 
 VARIANTS = {
@@ -106,6 +112,23 @@ VARIANTS = {
     # Levels read low because a burst filled only part of the window.
     "ignored_diluted": Treatment(absence="ignored", bias_db=-6.0, spread_db=3.0),
     "ignored_p60_diluted": Treatment(absence="ignored", intercept=0.6, bias_db=-6.0, spread_db=3.0),
+    # A trunked site of four frequencies (section 11 of the study).
+    # One of them followed: the site is on it a quarter of the time.
+    "one_of_four": Treatment(absence="ignored", intercept=0.25),
+    # All four as one emitter, still declared intermittent.
+    "site_ignored": Treatment(absence="ignored", repeaters=4),
+    "site_ignored_2db": Treatment(absence="ignored", repeaters=4, repeater_spread_db=2.0),
+    "site_ignored_4db": Treatment(absence="ignored", repeaters=4, repeater_spread_db=4.0),
+    # ... and declared continuous, so that silences count.
+    "site_admitted": Treatment(repeaters=4),
+    "site_admitted_2db": Treatment(repeaters=4, repeater_spread_db=2.0),
+    "site_admitted_4db": Treatment(repeaters=4, repeater_spread_db=4.0),
+    # ... with one of the four frequencies never declared: a quarter of the
+    # stops in range are silent on everything that is followed.
+    "site_three_of_four_ignored": Treatment(absence="ignored", intercept=0.75, repeaters=3,
+                                            repeater_spread_db=2.0),
+    "site_three_of_four_admitted": Treatment(intercept=0.75, repeaters=3,
+                                             repeater_spread_db=2.0),
 }
 
 
@@ -122,14 +145,24 @@ def grid_settings(correlation_m: float) -> SolveSettings:
     )
 
 
-def apply(measurements: list, rng: np.random.Generator, treatment: Treatment) -> list:
+def apply(
+    measurements: list,
+    rng: np.random.Generator,
+    treatment: Treatment,
+    site: np.random.Generator | None = None,
+) -> list:
     """One campaign as a bursty emitter would have left it."""
     treated = []
+    # The site's transmitters, from a stream of their own so that the stops'
+    # draws below are the same with and without them.
+    site = site or np.random.default_rng(0)
+    offsets = treatment.repeater_spread_db * site.standard_normal(max(treatment.repeaters, 1))
     for item in measurements:
         # Drawn for every stop, heard or not, so the stream does not depend
         # on the treatment.
         caught = rng.uniform() < treatment.intercept
         error = treatment.bias_db + treatment.spread_db * rng.standard_normal()
+        error += float(offsets[int(site.integers(len(offsets)))])
         heard = False
         if item.detected and caught:
             level = item.level_db + error
@@ -151,8 +184,10 @@ def run(scenario_name: str, variant: str, trials: int, seed: int, model_l: float
 
     def bursty(scenario, rng, settings):
         measurements, truth = original_simulate(scenario, rng, settings)
-        own = np.random.default_rng([seed, next(counter)])
-        return apply(measurements, own, treatment), truth
+        trial = next(counter)
+        own = np.random.default_rng([seed, trial])
+        site = np.random.default_rng([seed, trial, 1])
+        return apply(measurements, own, treatment, site), truth
 
     calibration.simulate_measurements = bursty
     if treatment.absence == "soft":
