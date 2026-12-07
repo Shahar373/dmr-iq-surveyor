@@ -71,6 +71,21 @@ noise-only seconds.)
 So for this transmitter the order of section 7 changes: **B2 first**, unless the bursts turn out
 to come as a fast train, in which case nothing is needed to start measuring in the field.
 
+**The owner's answer (2026-12-07): it is the fast train.** While it transmits, the bursts come
+30 ms on / 30 ms off, and a transmission comes every few minutes. So:
+
+- Nothing has to be built to start: each transmission is heard as a carrier 3 dB weaker (first
+  row of the table). The target is declared `intermittent`, because between transmissions there
+  is nothing to hear.
+- The limit is not detection but **being there when it transmits**. A drive-by lasts seconds and
+  the gap is minutes, so most drive bins are silent. Stand: holds of 3–5 minutes, chosen on the
+  drive screen (section 5).
+- The regions will stay open, since an `intermittent` target's silences are ignored. The step
+  that would close them is **B3** (absences that count in proportion to the hold), not B2: with
+  holds about as long as the gap, `q` is high enough for B3 to matter (section 4.4, finding 5).
+- Still unknown: how long one transmission lasts. If it is under about a second, a hold hears it
+  in a single window and the level is diluted (section 3.1), and B1 becomes worth its small cost.
+
 ## 2. What a burst meets on the way to the solver
 
 Nothing below is new; it is the existing chain, read with a burst in mind.
@@ -434,9 +449,11 @@ table or command) and each has to show its effect with `scripts/measure_burst_de
 | **B4** the page | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
 
 In general B1 is the first step: it is small, it is where the measured loss is largest for
-bursts of 60 ms and more, and B3's `q` needs the on-fraction it produces. For the owner's 30 ms
-bursts (section 1.1) B2 comes first, because it does what B1 does and also sees a single 30 ms
-burst, which B1 does only most of the time and at a level that can read far too low.
+bursts of 60 ms and more, and B3's `q` needs the on-fraction it produces. For sparse 30 ms
+bursts B2 would come first, because it does what B1 does and also sees a single 30 ms burst,
+which B1 does only most of the time and at a level that can read far too low. For the owner's
+transmitter as it turned out to be (section 1.1: a fast train every few minutes) neither is
+needed to detect it, and **B3 is the step that changes the result**.
 
 ## 8. What this study did not cover
 

@@ -35,7 +35,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tests"))
 
-from fixtures.device_probe import StubProbeRunner, present  # noqa: E402
+from fixtures.device_probe import StubProbeRunner, mocked_absent, present  # noqa: E402
 
 import dmr_iq_surveyor.live.session as live_session  # noqa: E402
 from dmr_iq_surveyor.capture.device import DeviceSettings  # noqa: E402
@@ -160,12 +160,19 @@ class SimulatedRoadReceiver:
         self.cursor = 0
         self.delivered = 0
         self.opened_at_sim = self.world.sim_time()
+        self.failed_once = False
 
     def set_gain(self, ifgr: float, lna: int) -> None:
         self._apply(ifgr, lna)
 
     def read_stream_chunk(self, max_frames: int) -> np.ndarray:
         frames = min(max_frames, 131_072)
+        fail_after = self.world.args.receiver_fail_after
+        if fail_after and not self.failed_once and self.delivered / self.rate >= fail_after:
+            # Once: the drive started again afterwards runs normally, as after
+            # a cable pushed back in.
+            self.failed_once = True
+            raise RuntimeError("SoapySDR readStream failed: SOAPY_SDR_TIMEOUT (simulated)")
         # Paced on the simulation clock, like a radio that delivers samples at
         # its own rate and no faster.
         due = self.opened_at_sim + (self.delivered + frames) / self.rate
@@ -204,16 +211,28 @@ class SimulatedRoadReceiver:
 class FakeGnss:
     """Stands in for `capture.gnss.GnssReader`: reports a healthy USB receiver."""
 
-    def __init__(self) -> None:
+    def __init__(self, poor: bool = False) -> None:
         self.fixes = 0
         self.last = time.monotonic()
+        self.poor = poor
+        self.outage = False
+
+    @property
+    def satellites(self) -> int:
+        return 2 if self.outage else (4 if self.poor else 11)
+
+    @property
+    def hdop(self) -> float:
+        return 6.5 if self.poor else 0.9
 
     def status(self) -> dict:
         return {
-            "configured": "simulated", "device": "simulated", "state": "fix", "error": "",
+            "configured": "simulated", "device": "simulated",
+            "state": "no_fix" if self.outage else "fix", "error": "",
             "sentences": self.fixes * 2, "bad_sentences": 0, "fixes": self.fixes,
-            "satellites": 11, "hdop": 0.9, "last_fix": None, "opened_at_utc": None,
-            "reconnects": 0, "last_sentence_age_s": round(time.monotonic() - self.last, 1),
+            "satellites": self.satellites, "hdop": None if self.outage else self.hdop,
+            "last_fix": None, "opened_at_utc": None,
+            "reconnects": 0, "last_sentence_age_s": 0.2,
             "fix_age_s": round(time.monotonic() - self.last, 1),
         }
 
@@ -240,7 +259,24 @@ def main() -> None:
     parser.add_argument("--burst-on", type=float, default=0.0, help="seconds on per period")
     parser.add_argument("--burst-period", type=float, default=0.0, help="0 = continuous")
     parser.add_argument("--work-dir", type=Path, default=None)
+    faults = parser.add_argument_group("faults, to see how the page reports them")
+    faults.add_argument(
+        "--gps-outage", default="", metavar="START,LENGTH",
+        help="the USB GNSS loses its fix START seconds into each drive, for LENGTH seconds",
+    )
+    faults.add_argument("--gps-poor", action="store_true", help="4 satellites, HDOP 6.5")
+    faults.add_argument(
+        "--receiver-fail-after", type=float, default=0.0, metavar="SECONDS",
+        help="the receiver stops delivering samples, once, after this much of a stream",
+    )
+    faults.add_argument(
+        "--no-receiver-for", type=float, default=0.0, metavar="SECONDS",
+        help="no SDR is found for the first SECONDS after start (then Rescan finds it)",
+    )
     args = parser.parse_args()
+    outage_start, outage_length = (
+        (float(v) for v in args.gps_outage.split(",")) if args.gps_outage else (0.0, 0.0)
+    )
 
     work = args.work_dir or Path(tempfile.mkdtemp(prefix="locate-sim-"))
     world = World(args)
@@ -258,24 +294,38 @@ def main() -> None:
         map_zoom=13,
         campaign_id="sim_startup",
     )
-    server = create_server(
-        settings, port=args.port, probe_runner=StubProbeRunner(present("RSP1B (simulated)"))
-    )
+    found = present("RSP1B (simulated)")
+    born = time.monotonic()
+
+    def probe(driver: str):
+        missing = time.monotonic() - born < args.no_receiver_for
+        return mocked_absent(driver) if missing else found(driver)
+
+    server = create_server(settings, port=args.port, probe_runner=StubProbeRunner(probe))
     service = server.service
     service.calibration_device_factory = lambda: receiver
-    gnss = FakeGnss()
+    gnss = FakeGnss(poor=args.gps_poor)
     service._gnss = gnss
 
     def drive_the_car() -> None:
         last = time.monotonic()
+        drive_began = None
         while True:
             time.sleep(0.2)
             now = time.monotonic()
             status = service.live_status()
             hold = status.get("hold") or {}
-            world.moving = bool(status.get("running")) and not hold.get("active")
+            running = bool(status.get("running"))
+            world.moving = running and not hold.get("active")
             world.advance(now - last)
             last = now
+            drive_began = (drive_began or now) if running else None
+            into_drive = (now - drive_began) if drive_began else -1.0
+            gnss.outage = bool(
+                outage_length and outage_start <= into_drive < outage_start + outage_length
+            )
+            if gnss.outage:
+                continue   # the car moves on; nobody is told where it is
             latitude, longitude = world.car_latlon()
             gnss.fixes += 1
             gnss.last = now
@@ -283,7 +333,7 @@ def main() -> None:
                 GnssFix(
                     latitude=latitude, longitude=longitude,
                     speed_mps=args.speed_mps if world.moving else 0.0, course_deg=None,
-                    satellites=11, hdop=0.9, altitude_m=None,
+                    satellites=gnss.satellites, hdop=gnss.hdop, altitude_m=None,
                     time_utc=datetime.now(UTC).isoformat(), source=GNSS_SOURCE_USB,
                 )
             )

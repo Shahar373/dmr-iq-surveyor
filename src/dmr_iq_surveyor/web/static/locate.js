@@ -48,10 +48,26 @@ const S = {
   lastHeard: null,
   pullOverBin: null,
   gpsLost: false,
+  gpsLostSince: null,    // when the drive last had a position, for the notice
+  gpsRemindedAt: 0,
+  driveFault: null,      // why the last drive ended by itself, if it did
+  liveHeard: 0,          // places this drive has heard the target at
+  heardAtSolve: null,    // ... and how many of them the region on screen knows of
+  holdsSeen: null,       // holds the drive had written when last looked at
   picking: false,        // the next map tap sets the known position
 };
 
 /* ------------------------------------------------------------- helpers */
+
+function placesSpoken(count) {
+  return count === 1 ? "במקום אחד" : `ב-${count} מקומות`;
+}
+
+// "1 מדידות" is not Hebrew.
+function countSpoken(count) {
+  if (count === 0) return "אין מדידות";
+  return count === 1 ? "מדידה אחת" : `${count} מדידות`;
+}
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -239,7 +255,10 @@ function show(name) {
     loadTargets().then(() => { if (S.screen === "advanced") fillAdvanced(); });
   }
   if (name === "menu") fillMenu();
+  if (name === "result") renderDriveFault();
+  if (name === "drive") renderDriveMeter();
   if (name === "home") {
+    S.driveFault = null;   // said once, on the result of the drive it ended
     updateHome();
     // Run counts and regions move during a drive; the chips and the buttons
     // that depend on them must not show what was true before it.
@@ -472,7 +491,9 @@ function renderStatus() {
 
   if (usbFresh()) {
     const sats = S.gnss.satellites;
-    pills.push(["", `USB GPS${sats !== null && sats !== undefined ? ` · ${num(sats)} לוויינים` : ""}`]);
+    const poor = gpsPoor(S.gnss);
+    pills.push([poor ? "warn" : "",
+      `USB GPS${sats !== null && sats !== undefined ? ` · ${num(sats)} לוויינים` : ""}${poor ? " · דיוק נמוך" : ""}`]);
   } else if (phoneFresh()) {
     pills.push(["", "GPS מהטלפון"]);
   } else if (S.gnss) {
@@ -522,15 +543,85 @@ function knownTargetFor(frequencyHz) {
 /* Why Start cannot work right now, in one line, or "" when it can. Only what
  * is certain: a receiver still being checked, or one a job holds, is not a
  * reason, and the phone's GPS is asked for at Start. */
+/* What is wrong with the receiver, in words a driver can act on. "" when
+ * nothing is, or when it is only being checked. */
+function receiverProblem() {
+  switch ((S.device || {}).state) {
+    case undefined: case "available": case "busy": case "checking":
+      return "";
+    case "disconnected":
+      return "המקלט לא נמצא. בדוק שכבל ה-USB של ה-SDR מחובר ל-Pi, ולחץ ״בדוק שוב״.";
+    case "failed":
+      return "המקלט מחובר אבל לא עונה. נתק וחבר את כבל ה-USB שלו, המתן כעשר שניות ולחץ ״בדוק שוב״.";
+    case "timed_out":
+      return "בדיקת המקלט נתקעה. לחץ ״בדוק שוב״. אם זה חוזר, נתק וחבר את המקלט.";
+    case "not_supported":
+      return "התוכנה של המקלט (SoapySDR) לא זמינה ב-Pi. את זה אי אפשר לתקן מהטלפון.";
+    default:
+      return "אין מקלט. בדוק שה-SDR מחובר ל-Pi, ולחץ ״בדוק שוב״.";
+  }
+}
+
+/* A fix from few satellites. Said, not acted on: a position wrong by up to
+ * 250 m did not change a region (Phase 8, Stage 3.2). */
+function gpsPoor(gnss) {
+  if (!gnss || gnss.state !== "fix") return false;
+  const few = gnss.satellites !== null && gnss.satellites !== undefined && gnss.satellites < 5;
+  const spread = gnss.hdop !== null && gnss.hdop !== undefined && gnss.hdop > 4;
+  return few || spread;
+}
+
+/* Why the Pi's own GNSS gives no position, as far as it says. */
+function usbGpsCause(gnss) {
+  if (!gnss) return "ל-Pi אין USB GPS.";
+  const seen = gnss.satellites !== null && gnss.satellites !== undefined
+    ? ` (רואה ${num(gnss.satellites)})` : "";
+  switch (gnss.state) {
+    case "searching": return "ה-USB GPS לא נמצא. בדוק שהוא מחובר ל-Pi.";
+    case "error": return "ה-USB GPS מחובר אבל לא נפתח.";
+    case "no_fix": return `ה-USB GPS מחפש לוויינים${seen}. הוא צריך שמיים פתוחים, ועד כמה דקות אחרי הדלקה.`;
+    default: return "ה-USB GPS איבד קליטה.";
+  }
+}
+
+/* { text, blocking } when positions are missing or weak, else null. */
+function gpsProblem() {
+  if (usbFresh()) {
+    return gpsPoor(S.gnss)
+      ? { text: "דיוק ה-GPS נמוך כרגע. אפשר לנסוע: טעות מיקום של עד 250 מ׳ לא משנה את התוצאה.", blocking: false }
+      : null;
+  }
+  if (phoneFresh()) return null;
+  const cause = usbGpsCause(S.gnss);
+  return window.isSecureContext
+    ? { text: `${cause} הנסיעה תשתמש ב-GPS של הטלפון.`, blocking: false }
+    : { text: `${cause} הטלפון ישתף מיקום רק בחיבור https.`, blocking: true };
+}
+
 function startBlocker() {
-  const state = (S.device || {}).state;
-  if (state && !["available", "busy", "checking"].includes(state)) {
-    return "אין מקלט: בדוק שה-SDR מחובר ל-Pi. הבדיקה חוזרת מעצמה.";
+  const receiver = receiverProblem();
+  if (receiver) return receiver;
+  const gps = gpsProblem();
+  return gps && gps.blocking ? gps.text : "";
+}
+
+/* Ask the Pi to look for the receiver now instead of at its next retry. */
+async function recheckReceiver() {
+  const button = $("#home-recheck");
+  button.disabled = true;
+  button.textContent = "בודק…";
+  try {
+    await post("/api/device/rescan", {});
+  } catch (_) { /* the state below says what is true either way */ }
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await sleep(1500);
+    try { await refreshState(); } catch (_) { continue; }
+    const device = S.device || {};
+    if (device.state !== "checking" && !device.refreshing) break;
   }
-  if (!usbFresh() && !phoneFresh() && !window.isSecureContext) {
-    return "אין GPS: ה-USB GPS של ה-Pi בלי קליטה, והטלפון ישתף מיקום רק בחיבור https.";
-  }
-  return "";
+  button.disabled = false;
+  button.textContent = "בדוק שוב את המקלט";
+  if (!receiverProblem() && S.screen === "home") speak("המקלט נמצא.");
 }
 
 /* The emission shown on the home screen: the typed frequency's own, unless
@@ -553,8 +644,18 @@ function updateHome() {
     ? "משדר לפרקים (bursts). מקום שבו לא נשמע לא נחשב, כי ייתכן שפשוט לא שידר. עצירות למדידה עדיפות על נסיעה רצופה."
     : "באוויר כל הזמן. מקום שבו לא נשמע נחשב ראיה, וזה חלק חשוב מהתוצאה.";
   const blocker = startBlocker();
+  const receiver = receiverProblem();
   $("#home-block").hidden = !blocker;
-  $("#home-block").textContent = blocker;
+  // The Pi's own account of the fault goes under ours, for whoever debugs it.
+  const device = S.device || {};
+  const told = receiver ? (device.probe_error || device.reason || "") : "";
+  const said = told && told !== device.state ? told : "";
+  $("#home-block").innerHTML = blocker + (said ? `<span class="detail">${escapeHtml(said)}</span>` : "");
+  $("#home-recheck").hidden = !receiver;
+  const gps = gpsProblem();
+  const warning = !blocker && gps && !gps.blocking ? gps.text : "";
+  $("#home-warn").hidden = !warning;
+  $("#home-warn").innerHTML = warning;
   const start = $("#start");
   if (!S.starting) {
     start.disabled = Boolean(blocker);
@@ -566,7 +667,9 @@ function updateHome() {
     ? (known.needs_calibration
       ? "יעד קיים שעדיין לא כויל: לפני הנסיעה יש כיול של דקה בעמידה."
       : "יעד קיים: ממשיכים את הקמפיין שלו באותו הגבר, בלי כיול.")
-    : "יעד חדש: לפני הנסיעה יש כיול של דקה בעמידה, במקום שבו התדר נשמע.";
+    : (emission === "intermittent"
+      ? "יעד חדש: לפני הנסיעה יש כיול של דקה בעמידה. המשדר לא צריך לשדר בזמן הכיול."
+      : "יעד חדש: לפני הנסיעה יש כיול של דקה בעמידה, במקום שבו התדר נשמע.");
 }
 
 function parseFrequency() {
@@ -655,11 +758,15 @@ async function viewResult() {
 
 async function startCalibration() {
   show("calibrate");
-  $("#cal-hint").innerHTML =
-    `קובע הגבר קבוע לקמפיין של ${num(mhz(S.active.frequency_hz))} MHz. עדיף לעמוד במקום שבו התדר נשמע.`;
+  // A transmitter that comes up every few minutes will not be on the air for
+  // this minute, and does not need to be: its gain is set from the noise.
+  $("#cal-hint").innerHTML = S.active.emission === "intermittent"
+    ? `קובע הגבר קבוע לקמפיין של ${num(mhz(S.active.frequency_hz))} MHz לפי רעש הרקע. המשדר לא צריך לשדר עכשיו. רק לעמוד במקום.`
+    : `קובע הגבר קבוע לקמפיין של ${num(mhz(S.active.frequency_hz))} MHz. עדיף לעמוד במקום שבו התדר נשמע.`;
   $("#cal-result").hidden = true;
   $("#cal-choice").hidden = true;
   $("#cal-cancel").hidden = false;
+  $("#cal-cancel").textContent = "ביטול";
   setRing(0);
   $("#cal-label").textContent = "מתחיל…";
   try {
@@ -668,7 +775,7 @@ async function startCalibration() {
     speak("מכייל הגבר. עמוד במקום כדקה.", { urgent: true });
     pollCalibration();
   } catch (error) {
-    calibrationOutcome(`הכיול לא התחיל: ${error.message}`);
+    calibrationOutcome(calibrationFailure("הכיול לא התחיל.", error.message));
   }
 }
 
@@ -698,40 +805,105 @@ async function pollCalibration() {
     const result = job.result || {};
     setRing(1);
     const judgedByTarget = result.method === "target_snr_plateau";
-    if (result.applied && result.status === "ok" && judgedByTarget) {
-      $("#cal-label").textContent = "ההגבר נקבע. אפשר לנסוע.";
-      speak("ההגבר נקבע. אפשר לנסוע.", { urgent: true });
+    // A bursty target is rarely on for the gain sweep, so the noise floor is
+    // the expected way to set its gain, not a second-best one: nothing to
+    // decide, and a driver alone should not be asked to.
+    const bursty = Boolean(S.active && S.active.emission === "intermittent");
+    if (result.applied && result.status === "ok" && (judgedByTarget || bursty)) {
+      const said = judgedByTarget ? "ההגבר נקבע. אפשר לנסוע." : "ההגבר נקבע לפי רעש הרקע. אפשר לנסוע.";
+      $("#cal-label").innerHTML = `${said}<br>${gainLine(result)}`;
+      speak(said, { urgent: true });
       await refreshState();
-      await sleep(900);
+      await sleep(1500);
       await startDrive();
       return;
     }
-    // A bursty target is rarely on for the whole gain sweep, so the noise
-    // floor is the expected way to set its gain, not a second-best one.
-    const bursty = S.active && S.active.emission === "intermittent";
-    const unheard = bursty
-      ? "התדר לא נשמע ברציפות בזמן הכיול, כצפוי ממשדר לסירוגין. ההגבר נקבע לפי רצפת הרעש, וזה מספיק כדי לנסוע."
-      : "התדר לא נשמע כאן, אז ההגבר נקבע לפי רצפת הרעש בלבד. עדיף לכייל במקום שבו התדר נשמע.";
-    const why = !judgedByTarget
-      ? unheard
-      : `ההגבר לא שונה: ${result.apply_reason || result.status}`;
-    calibrationOutcome(why);
-    speak("הכיול הסתיים. בדוק את המסך.", { urgent: true });
+    const verdict = calibrationVerdict(result);
+    calibrationOutcome(verdict);
+    speak(verdict.say, { urgent: true });
   } else if (job.status === "cancelled") {
     show("home");
   } else {
-    calibrationOutcome(`הכיול נכשל: ${job.error || "שגיאה לא ידועה"}`);
-    speak("הכיול נכשל.", { urgent: true });
+    calibrationOutcome(calibrationFailure("הכיול נכשל.", job.error || ""));
+    speak("הכיול נכשל. בדוק את המסך.", { urgent: true });
   }
 }
 
-function calibrationOutcome(message) {
+/* The gain a calibration left in force, as the settings screen names it. */
+function gainLine(result) {
+  const gain = result.in_force || result.recommended;
+  if (!gain || gain.lna_state === undefined) return "";
+  return `הגבר בתוקף: ${num(`LNA ${gain.lna_state} · IF ${Number(gain.if_gain_reduction_db)} dB`)}`;
+}
+
+/* A calibration that finished without settling everything: what happened,
+ * what to do about it, and which of the two buttons is the usual one. */
+function calibrationVerdict(result) {
+  if (result.status === "all_clipped") {
+    return {
+      tone: "bad", retryFirst: true,
+      what: "המקלט רווי בכל ההגברים.",
+      todo: "כנראה יש משדר חזק מאוד קרוב. התרחק כמה מאות מטרים וכייל שוב.",
+      drive: "סע בהגבר הקיים", say: "הכיול לא הצליח. המקלט רווי. התרחק וכייל שוב.",
+    };
+  }
+  if (result.status !== "ok") {
+    return {
+      tone: "bad", retryFirst: true,
+      what: "לא נמצאה הגדרת הגבר שמישה.",
+      todo: "בדוק שהאנטנה מחוברת למקלט, וכייל שוב.",
+      detail: result.status, drive: "סע בהגבר הקיים",
+      say: "הכיול לא הצליח. בדוק את האנטנה וכייל שוב.",
+    };
+  }
+  if (!result.applied) {
+    return {
+      tone: "", retryFirst: false,
+      what: "ההגבר נשאר כמו שהיה.",
+      todo: "לקמפיין הזה כבר יש מדידות בהגבר הקיים, ושינוי באמצע היה מונע להשוות ביניהן. אפשר להמשיך לנסוע. כדי לעבור להגבר החדש: הגדרות היעד, ״התחל מחדש״.",
+      detail: result.apply_reason, gain: gainLine(result),
+      say: "ההגבר נשאר כמו שהיה. אפשר לנסוע.",
+    };
+  }
+  // Applied, from the noise floor, for a target said to be always on.
+  return {
+    tone: "", retryFirst: false,
+    what: "ההגבר נקבע, אבל התדר לא נשמע כאן.",
+    todo: "ההגבר נקבע לפי רעש הרקע בלבד, וזה שמיש. אם המשדר אמור להישמע במקום הזה, כייל שוב. אם לא, המשך לנסיעה.",
+    gain: gainLine(result),
+    say: "ההגבר נקבע, אבל התדר לא נשמע כאן. בדוק את המסך.",
+  };
+}
+
+function calibrationFailure(what, error) {
+  const receiver = /sdr|soapy|device|stream|usb|driver/i.test(error || "");
+  return {
+    tone: "bad", retryFirst: true, what,
+    todo: receiver
+      ? "המקלט לא ענה. בדוק שכבל ה-USB שלו מחובר ל-Pi, וכייל שוב."
+      : "נסה לכייל שוב. אם זה חוזר, הפרטים למטה אומרים למה.",
+    detail: error, drive: "סע בהגבר הקיים",
+  };
+}
+
+function calibrationOutcome(verdict) {
   $("#cal-label").textContent = "";
   const node = $("#cal-result");
   node.hidden = false;
-  node.textContent = message;
+  node.className = `notice${verdict.tone ? ` ${verdict.tone}` : ""}`;
+  node.innerHTML =
+    `<span class="what">${verdict.what}</span>${verdict.todo}` +
+    (verdict.gain ? `<br>${verdict.gain}` : "") +
+    (verdict.detail ? `<span class="detail">${escapeHtml(verdict.detail)}</span>` : "");
+  // The usual next step is the filled button, whichever it is.
+  const drive = $("#cal-drive");
+  const retry = $("#cal-retry");
+  drive.textContent = verdict.drive || "המשך לנסיעה";
+  drive.className = verdict.retryFirst ? "secondary" : "primary";
+  retry.className = verdict.retryFirst ? "primary" : "secondary";
   $("#cal-choice").hidden = false;
-  $("#cal-cancel").hidden = true;
+  $("#cal-cancel").hidden = !verdict.retryFirst;
+  $("#cal-cancel").textContent = verdict.retryFirst ? "חזרה" : "ביטול";
 }
 
 async function cancelCalibration() {
@@ -815,6 +987,13 @@ async function startDrive() {
   S.lastHeard = null;
   S.pullOverBin = null;
   S.gpsLost = false;
+  S.gpsLostSince = null;
+  S.driveFault = null;
+  S.liveHeard = 0;
+  S.heardAtSolve = 0;
+  S.holdsSeen = 0;
+  $("#drive-fault").hidden = true;
+  $("#drive-fault").dataset.key = "";
   enterDrive();
   speak("הנסיעה התחילה. מודד.");
   pollLive();
@@ -827,7 +1006,9 @@ function enterDrive() {
   const intermittent = S.active.emission === "intermittent";
   // A burst is caught only by being there when it is sent: an intermittent
   // target gets longer stationary measurements, and says why.
-  setHoldSeconds(intermittent ? 180 : 60);
+  let chosen = 0;
+  try { chosen = Number(localStorage.getItem("locate.hold")) || 0; } catch (_) { /* default below */ }
+  setHoldSeconds(intermittent ? ([60, 180, 300].includes(chosen) ? chosen : 180) : 60);
   $("#hold-length").hidden = !intermittent;
   $("#drive-note").hidden = !intermittent;
   $("#drive-note").textContent = intermittent
@@ -877,13 +1058,95 @@ async function pollLive() {
       S.driveWasRunning = false;
       S.liveJobId = null;
       releaseScreen();
-      speak(`הנסיעה נעצרה. ${payload.bin_count || 0} מדידות.`);
+      // A drive the driver stopped and a drive that fell over look the same
+      // from the map. The job says which, and a driver has to be told.
+      const job = payload.job || {};
+      S.driveFault = job.status === "failed" ? driveFailure(job.error || "") : null;
+      if (S.driveFault) {
+        speak(S.driveFault.say, { urgent: true });
+        // The registry may still believe in a receiver that just went away.
+        post("/api/device/rescan", {}).catch(() => {});
+      } else {
+        speak(`הנסיעה נעצרה. ${countSpoken(payload.bin_count || 0)}.`);
+      }
       show("result");
+      renderDriveFault();
       requestSolve();
     }
     return;
   }
   S.livePollTimer = setTimeout(pollLive, POLL_MS);
+}
+
+/* Why a drive ended by itself, for the screen and for the speaker. */
+function driveFailure(error) {
+  const gps = /gnss|gps|position|fix/i.test(error);
+  const receiver = !gps && /sdr|soapy|device|stream|usb|driver|timeout|overflow/i.test(error);
+  if (gps) {
+    return {
+      what: "הנסיעה נעצרה: אין מיקום.",
+      todo: "המדידות עד עכשיו נשמרו. כשה-GPS חוזר, לחץ ״המשך לנסוע״.",
+      detail: error, say: "הנסיעה נעצרה כי אין GPS. המדידות נשמרו.",
+    };
+  }
+  if (receiver) {
+    return {
+      what: "הנסיעה נעצרה: המקלט הפסיק לענות.",
+      todo: "המדידות עד עכשיו נשמרו. בדוק את כבל ה-USB של המקלט, המתן כעשר שניות ולחץ ״המשך לנסוע״.",
+      detail: error, say: "הנסיעה נעצרה. המקלט הפסיק לענות. המדידות נשמרו.",
+    };
+  }
+  return {
+    what: "הנסיעה נעצרה בגלל תקלה.",
+    todo: "המדידות עד עכשיו נשמרו. לחץ ״המשך לנסוע״ כדי להמשיך.",
+    detail: error, say: "הנסיעה נעצרה בגלל תקלה. המדידות נשמרו.",
+  };
+}
+
+function renderDriveFault() {
+  const node = $("#res-fault");
+  const fault = S.driveFault;
+  node.hidden = !fault;
+  if (fault) {
+    node.innerHTML = `<span class="what">${fault.what}</span>${fault.todo}` +
+      (fault.detail ? `<span class="detail">${escapeHtml(fault.detail)}</span>` : "");
+  }
+}
+
+/* No position while driving: windows without one are not kept, so this is
+ * the fault that silently costs measurements. Said on screen for as long as
+ * it lasts, and aloud once a minute. */
+function renderGpsFault(payload, stale) {
+  const node = $("#drive-fault");
+  if (!(stale && payload.running)) {
+    S.gpsLostSince = null;
+    node.hidden = true;
+    return;
+  }
+  if (!S.gpsLostSince) { S.gpsLostSince = Date.now(); S.gpsRemindedAt = Date.now(); }
+  const seconds = Math.round((Date.now() - S.gpsLostSince) / 1000);
+  const phone = window.isSecureContext
+    ? (S.watchId === null
+      ? '<button type="button" class="secondary inline" id="use-phone-gps">השתמש ב-GPS של הטלפון</button>'
+      : " ה-GPS של הטלפון מופעל; ממתין למיקום ממנו.")
+    : " (GPS מהטלפון זמין רק בחיבור https.)";
+  // Rebuilt only when the wording changes, so the button is not replaced
+  // under a finger every two seconds.
+  const key = `${(payload.gnss || {}).state}|${(payload.gnss || {}).satellites}|${S.watchId === null}`;
+  if (node.dataset.key !== key) {
+    node.dataset.key = key;
+    node.innerHTML =
+      '<span class="what">אין מיקום כבר <span class="num" id="gps-gone">0</span> ש׳. מדידות בלי מיקום לא נשמרות.</span>' +
+      `${usbGpsCause(payload.gnss || null)} עצור במקום עם שמיים פתוחים עד שהוא חוזר.${phone}`;
+    const button = $("#use-phone-gps");
+    if (button) button.addEventListener("click", () => { startPhoneGps(); node.dataset.key = ""; });
+  }
+  $("#gps-gone").textContent = String(seconds);
+  node.hidden = false;
+  if (Date.now() - S.gpsRemindedAt > 60000) {
+    S.gpsRemindedAt = Date.now();
+    speak("עדיין אין GPS. המדידות לא נשמרות.", { urgent: true });
+  }
 }
 
 function renderDrive(payload) {
@@ -923,17 +1186,24 @@ function renderDrive(payload) {
   const age = payload.position_age_seconds;
   const stale = age === null || age === undefined || age > 10;
   const gpsCell = $("#hud-gps");
-  gpsCell.className = stale ? "lost" : "";
-  $("#hud-gps-v").textContent = stale ? "אבד" : (payload.position_source === "usb_gnss" ? "USB" : "טלפון");
-  $("#hud-gps-l").textContent = stale ? "GPS" : `GPS · ${Math.round(age)} ש׳`;
+  const usb = payload.position_source === "usb_gnss";
+  const poor = !stale && usb && gpsPoor(payload.gnss);
+  gpsCell.className = stale ? "lost" : (poor ? "warnv" : "");
+  $("#hud-gps-v").textContent = stale ? "אבד" : (usb ? "USB" : "טלפון");
+  $("#hud-gps-l").textContent = stale ? "GPS" : (poor ? "GPS · דיוק נמוך" : `מיקום לפני ${Math.round(age)} ש׳`);
+  renderGpsFault(payload, stale);
 
   // Edge-triggered speech: each event once, never a stream.
   if (stale && !S.gpsLost && payload.running) { S.gpsLost = true; speak("ה-GPS אבד.", { urgent: true }); }
   if (!stale && S.gpsLost) { S.gpsLost = false; speak("ה-GPS חזר."); }
   if (bins >= S.announcedBins + 5) { S.announcedBins = bins; speak(`${bins} מדידות.`); }
+  // A hold that was just written speaks for itself, further down.
+  const holdWritten = S.holdsSeen !== null && ((payload.hold || {}).holds_written || 0) > S.holdsSeen;
   if (last) {
-    if (S.lastHeard === false && last.heard) speak("נשמע שוב.");
-    if (S.lastHeard === true && !last.heard && last.absence_is_evidence) speak("לא נשמע.");
+    if (!holdWritten) {
+      if (S.lastHeard === false && last.heard) speak("נשמע שוב.");
+      if (S.lastHeard === true && !last.heard && last.absence_is_evidence) speak("לא נשמע.");
+    }
     S.lastHeard = last.heard;
   }
 
@@ -959,6 +1229,21 @@ function renderDrive(payload) {
       speak("המדידה במקום הסתיימה. אפשר לנסוע.", { urgent: true });
     }
   }
+  // ... and what it found, once the drive reports the hold as written.
+  const written = hold.holds_written || 0;
+  if (S.holdsSeen === null) S.holdsSeen = written;   // joined a drive under way
+  if (written > S.holdsSeen) {
+    S.holdsSeen = written;
+    if (last) {
+      speak(last.heard
+        ? `כאן נשמע, ${Math.round(last.level_db)} דציבל.`
+        : (last.absence_is_evidence ? "כאן לא נשמע." : "כאן היה שקט."));
+    }
+  }
+  S.liveHeard = target ? target.heard : 0;
+  // The note on why to stop has done its work once a stop has been made.
+  if (((payload.hold || {}).holds_written || 0) > 0) $("#drive-note").hidden = true;
+  renderDriveMeter();
   drawDrive(payload);
 }
 
@@ -1000,6 +1285,7 @@ async function requestSolve() {
   const button = $("#solve");
   button.disabled = true;
   button.textContent = "מחשב…";
+  button.classList.remove("pulse");
   if (S.screen === "result") $("#res-title").textContent = "מחשב…";
   try {
     const started = await post("/api/locate/solve", {});
@@ -1032,8 +1318,9 @@ async function pollResult() {
   const button = $("#solve");
   button.disabled = false;
   button.textContent = "עדכן תוצאה";
-  showResult(answer.result);
-  if (S.screen === "drive" && answer.result && answer.result.solution) speak("התוצאה עודכנה.");
+  S.heardAtSolve = S.liveHeard;
+  showResult(answer.result, { announce: true });
+  renderDriveMeter();
 }
 
 function formatArea(km2) {
@@ -1059,24 +1346,160 @@ function statusTitle(solution) {
   }
 }
 
-function statusExplanation(solution) {
-  switch (solution.status) {
-    case "unbounded_region":
-      return "אזור ה-90% מגיע עד קצה השטח שנבדק. כדאי לנסוע גם מעבר לו, בצד הרחוק.";
-    case "weak_geometry":
-      return "כל המדידות מאותו צד. מדידות מסביב למשדר יסגרו את האזור הרבה יותר מנסיעה ארוכה בצד אחד.";
-    case "insufficient_evidence":
-      // For a bursty target a silent place says nothing, so only places
-      // that heard it add up.
-      return S.active && S.active.emission === "intermittent"
-        ? "צריך עוד מקומות שבהם התדר נשמע. ליעד שמשדר לסירוגין, עצירה למדידה תופסת אותו הרבה יותר מנסיעה."
-        : "צריך עוד מדידות, גם במקומות שבהם התדר לא נשמע.";
-    default:
-      return "";
-  }
+/* ---------------------------------------------------------------- meter
+ * "How much is still missing": three steps a campaign goes through, and the
+ * one thing that would move it on now. Read from the last computed region,
+ * so it is as old as that region is -- the drive screen says when
+ * measurements have been added since.
+ *
+ * The goal of ten places heard is a rule of thumb, not a threshold of the
+ * solver: it is about where the simulated campaigns of
+ * docs/phase8-burst-emitter-feasibility.md stopped improving quickly. Under
+ * 90 degrees the solver itself calls the geometry weak. */
+const HEARD_GOAL = 10;
+
+function isIntermittent() {
+  return Boolean(S.active && S.active.emission === "intermittent");
 }
 
-function showResult(result) {
+function meterModel(result) {
+  const bursty = isIntermittent();
+  const solution = result && result.solution;
+  if (!solution) {
+    const heard = S.liveHeard || 0;
+    return {
+      steps: [
+        { state: heard ? "part" : "todo", value: num(heard), label: "נשמע בנסיעה" },
+        { state: "todo", value: "–", label: "פריסת כיוונים" },
+        { state: "todo", value: "–", label: "אין אזור עדיין" },
+      ],
+      next: heard >= 2
+        ? "יש מספיק לאזור ראשון. לחץ ״עדכן תוצאה״."
+        : (bursty
+          ? "צריך שני מקומות שבהם המשדר נשמע. עצור, לחץ ״מדוד כאן״ וחכה שיעלה לאוויר."
+          : "צריך שני מקומות שבהם המשדר נשמע. המשך לנסוע."),
+      say: "",
+    };
+  }
+  const heard = solution.detection_count || 0;
+  const silent = solution.non_detection_count || 0;
+  const span = solution.azimuth_span_deg;
+  const hasSpan = span !== null && span !== undefined;
+  const area = solution.area_km2_90;
+  const status = solution.status;
+  const stops = (result.plan && result.plan.top_stops) || [];
+  const toward = stops.length && stops[0].bearing_from_mode_deg !== undefined
+    ? compass(stops[0].bearing_from_mode_deg) : "";
+
+  const steps = [
+    {
+      state: heard >= HEARD_GOAL ? "done" : (heard >= 2 ? "part" : "todo"),
+      value: heard >= HEARD_GOAL ? num(heard) : `${num(heard)}<small> מתוך ~${num(HEARD_GOAL)}</small>`,
+      label: silent ? `נשמע · ${silent} לא` : "מקומות שנשמע",
+    },
+    {
+      state: !hasSpan || span < 90 ? "todo" : (span < 180 ? "part" : "done"),
+      value: hasSpan ? num(`${Math.round(span)}°`) : "–",
+      label: !hasSpan ? "פריסת כיוונים" : (span < 90 ? "מצד אחד בלבד" : (span < 180 ? "מכמה כיוונים" : "מסביב")),
+    },
+    status === "ok"
+      ? { state: "done", value: num(formatArea(area)), label: "קמ״ר · סגור" }
+      : (area
+        ? { state: "part", value: num(`${formatArea(area)}+`), label: "קמ״ר · פתוח" }
+        : { state: "todo", value: "–", label: "אין אזור עדיין" }),
+  ];
+
+  let next;
+  let say;
+  if (heard === 0) {
+    next = bursty
+      ? "עוד לא נשמע באף מקום. עצור במקום שבו סביר שיישמע, לחץ ״מדוד כאן״ וחכה שיעלה לאוויר."
+      : "עוד לא נשמע באף מקום. המשך לנסוע עד שיישמע.";
+    say = "עוד לא נשמע באף מקום.";
+  } else if (heard < 2) {
+    next = "נשמע במקום אחד. עוד מקום אחד שבו הוא נשמע ייתן אזור ראשון.";
+    say = "נשמע במקום אחד. צריך עוד אחד.";
+  } else if (!area) {
+    next = "עוד אין אזור. צריך עוד מקומות שבהם המשדר נשמע.";
+    say = `נשמע ${placesSpoken(heard)}. עוד אין אזור.`;
+  } else if (hasSpan && span < 90) {
+    next = `כל המקומות שבהם נשמע נמצאים באותו צד. מדוד מצד אחר${toward ? `, למשל מ${toward}` : ""}: זה יצמצם את האזור יותר מכל מדידה נוספת כאן.`;
+    say = `נשמע ${placesSpoken(heard)}, כולם מאותו צד.`;
+  } else if (status !== "ok") {
+    const more = heard < HEARD_GOAL
+      ? `יש ${heard} מקומות שבהם נשמע; בערך ${HEARD_GOAL}, מסביב לאזור, נותנים תוצאה טובה.`
+      : `יש כבר ${heard} מקומות. מכאן כל מקום נוסף מוסיף מעט, אלא אם הוא מכיוון חדש או בתוך האזור עצמו.`;
+    next = bursty
+      ? `האזור עדיין פתוח. ליעד לסירוגין רק מקומות שבהם הוא נשמע מצמצמים אותו. ${more}`
+      : `האזור עדיין פתוח: הוא מגיע לקצה השטח שנבדק. מדידות מעבר לו, גם כאלה שלא שומעות דבר, יסגרו אותו. ${more}`;
+    say = `נשמע ${placesSpoken(heard)}. האזור עדיין פתוח.`;
+  } else {
+    next = heard < HEARD_GOAL
+      ? "האזור סגור. מקומות נוספים שבהם נשמע, בעיקר מכיוון חדש, עוד יקטינו אותו."
+      : "האזור סגור, ויש מספיק מקומות. מכאן הוא יקטן לאט; אפשר להתחיל לחפש בתוכו.";
+    say = `נשמע ${placesSpoken(heard)}. האזור סגור, ${Math.round(area)} קילומטר רבוע.`;
+  }
+  if (toward) say += ` כדאי למדוד גם מ${toward}.`;
+  return { steps, next, say };
+}
+
+/* The last two regions of a campaign, kept on the phone, so that the meter
+ * can say whether the last measurements made any difference. Only two closed
+ * regions are compared: an open one's area is cut off by the analysed grid. */
+function regionTrend(result) {
+  const solution = result && result.solution;
+  if (!solution || !result.campaign_id || !result.solve_batch_id) return "";
+  let previous = null;
+  try {
+    const key = `locate.solves.${result.campaign_id}`;
+    let seen = JSON.parse(localStorage.getItem(key) || "[]");
+    if (!seen.length || seen[seen.length - 1].batch !== result.solve_batch_id) {
+      seen.push({
+        batch: result.solve_batch_id, area: solution.area_km2_90,
+        status: solution.status, heard: solution.detection_count,
+      });
+      seen = seen.slice(-2);
+      localStorage.setItem(key, JSON.stringify(seen));
+    }
+    if (seen.length === 2) previous = seen[0];
+  } catch (_) { return ""; }
+  if (!previous || previous.status !== "ok" || solution.status !== "ok") return "";
+  if (!previous.area || !solution.area_km2_90 || previous.heard === solution.detection_count) return "";
+  const change = (previous.area - solution.area_km2_90) / previous.area;
+  if (change >= 0.1) return `האזור קטן ב-${num(`${Math.round(change * 100)}%`)} מאז החישוב הקודם: המדידות האחרונות עזרו.`;
+  if (change > -0.1) return "האזור כמעט לא השתנה מאז החישוב הקודם: עוד מדידות מאותו סוג כבר לא מוסיפות.";
+  return "";
+}
+
+function renderMeter(node, model, extra) {
+  node.innerHTML =
+    '<div class="meter-steps">' +
+    model.steps.map((step) =>
+      `<div class="mstep ${step.state}"><div class="v">${step.value}</div><div class="l">${step.label}</div></div>`,
+    ).join("") +
+    "</div>" +
+    `<p class="meter-next"><b>מה חסר:</b> ${model.next}</p>` +
+    (extra ? `<p class="meter-stale">${extra}</p>` : "");
+  node.hidden = false;
+}
+
+/* On the drive screen the meter is as old as the region on the map; say so
+ * when the drive has heard the target somewhere new since. */
+function renderDriveMeter() {
+  if (S.screen !== "drive" || !S.active) return;
+  const result = S.lastResult && !S.lastResult.error ? S.lastResult : null;
+  const added = result && result.solution && S.heardAtSolve !== null
+    ? Math.max(0, S.liveHeard - S.heardAtSolve) : 0;
+  const stale = added > 0
+    ? (added === 1 ? "מאז החישוב נוסף מקום אחד שבו נשמע. לחץ ״עדכן תוצאה״."
+      : `מאז החישוב נוספו ${num(added)} מקומות שבהם נשמע. לחץ ״עדכן תוצאה״.`)
+    : "";
+  renderMeter($("#drive-meter"), meterModel(result), stale);
+  const solve = $("#solve");
+  if (!solve.disabled) solve.classList.toggle("pulse", added > 0 || (!result && S.liveHeard >= 2));
+}
+
+function showResult(result, { announce = false } = {}) {
   S.lastResult = result;
   drawResult(result);
   const drawable = Boolean(result && result.regions && (result.regions.features || [])
@@ -1085,8 +1508,7 @@ function showResult(result) {
   renderResultAge();
   if (!result) {
     $("#res-title").textContent = "אין עדיין תוצאה";
-    $("#res-facts").hidden = true;
-    ["#res-plan", "#res-suspect", "#res-truth", "#res-nav", "#res-when"].forEach((id) => {
+    ["#res-meter", "#res-legend", "#res-plan", "#res-suspect", "#res-truth", "#res-nav", "#res-when"].forEach((id) => {
       $(id).hidden = true;
     });
     return;
@@ -1098,28 +1520,27 @@ function showResult(result) {
   }
   const solution = result.solution;
   $("#res-title").innerHTML = statusTitle(solution);
-  $("#res-facts").hidden = false;
-  $("#res-heard").textContent = String(solution.detection_count || 0);
-  $("#res-silent").textContent = String(solution.non_detection_count || 0);
-  $("#res-area").textContent = solution.area_km2_90 ? formatArea(solution.area_km2_90) : "–";
+  const model = meterModel(result);
+  renderMeter($("#res-meter"), model, regionTrend(result));
+  $("#res-legend").hidden = !drawable;
+  $("#how-emission").innerHTML = isIntermittent()
+    ? "<b>יעד לסירוגין</b>: מקום שבו לא נשמע לא נחשב, כי ייתכן שפשוט לא שידר. לכן האזור כמעט תמיד נשאר פתוח, ורק מקומות נוספים שבהם נשמע מצמצמים אותו."
+    : "<b>יעד רציף</b>: גם מקומות שבהם לא נשמע נחשבים. הם אלה שסוגרים את האזור מהצד הרחוק.";
+  // Aloud for a driver who asked for it or has just stopped: the same three
+  // facts the meter shows, and where to measure next.
+  if (announce && model.say && (S.screen === "drive" || S.screen === "result")) speak(model.say);
 
   const plan = result.plan;
   const planNode = $("#res-plan");
   const stops = (plan && plan.top_stops) || [];
-  const explanation = statusExplanation(solution);
   const navigable = stops.length > 0 && typeof stops[0].latitude === "number";
   $("#res-nav").hidden = !navigable;
   if (navigable) $("#res-nav").href = navigationLink(stops[0].latitude, stops[0].longitude);
   if (stops.length && stops[0].bearing_from_mode_deg !== undefined) {
     const km = (stops[0].distance_from_mode_m / 1000).toFixed(1);
     planNode.innerHTML =
-      `כדאי למדוד גם מ${compass(stops[0].bearing_from_mode_deg)} לאזור, כ-${num(km)} ק״מ ` +
-      "מהנקודה הסבירה. מדידה שם תקטין את האזור הכי הרבה." +
-      (explanation ? ` ${explanation}` : "");
-    planNode.hidden = false;
-    speakPlan(stops[0]);
-  } else if (explanation) {
-    planNode.textContent = explanation;
+      `<b>לאן עכשיו:</b> מ${compass(stops[0].bearing_from_mode_deg)} לאזור, כ-${num(km)} ק״מ ` +
+      "מהנקודה הסבירה (מסומן ״מדוד כאן״ במפה). מדידה שם תקטין את האזור הכי הרבה.";
     planNode.hidden = false;
   } else {
     planNode.hidden = true;
@@ -1170,11 +1591,6 @@ function navigationLink(latitude, longitude) {
   return /Android/i.test(navigator.userAgent)
     ? `geo:${at}?q=${at}`
     : `https://www.google.com/maps/search/?api=1&query=${at}`;
-}
-
-function speakPlan(stop) {
-  if (S.screen !== "result" && S.screen !== "drive") return;
-  speak(`כדאי למדוד גם מ${compass(stop.bearing_from_mode_deg)} לאזור.`);
 }
 
 /* ------------------------------------------------------------ advanced */
@@ -1418,9 +1834,11 @@ function wire() {
   }));
   $$("[data-hold]").forEach((node) => node.addEventListener("click", () => {
     setHoldSeconds(Number(node.dataset.hold));
+    try { localStorage.setItem("locate.hold", node.dataset.hold); } catch (_) { /* this drive only */ }
   }));
   $("#freq").addEventListener("keydown", (event) => { if (event.key === "Enter") startLocate(); });
   $("#cal-cancel").addEventListener("click", cancelCalibration);
+  $("#home-recheck").addEventListener("click", recheckReceiver);
   $("#cal-retry").addEventListener("click", startCalibration);
   $("#cal-drive").addEventListener("click", startDrive);
   $("#hold").addEventListener("click", requestHold);

@@ -48,7 +48,9 @@
         <p class="hint" id="home-emission-hint"></p>
       </div>
       <div class="status" id="status"></div>
-      <div class="notice bad" id="home-block" hidden></div>
+      <div class="notice bad" id="home-block" hidden role="status"></div>
+      <button class="secondary" id="home-recheck" hidden>בדוק שוב את המקלט</button>
+      <div class="notice" id="home-warn" hidden role="status"></div>
       <button class="primary" id="start">התחל</button>
       <button class="secondary" id="home-result" hidden>הצג תוצאה</button>
       <p class="hint" id="home-hint"></p>
@@ -63,9 +65,9 @@
         <circle class="p" id="ring" cx="70" cy="70" r="60" stroke-dasharray="377" stroke-dashoffset="377"></circle>
       </svg>
       <div class="ringlabel" id="cal-label">מתחיל…</div>
-      <div class="notice" id="cal-result" hidden></div>
+      <div class="notice" id="cal-result" hidden role="status"></div>
       <div class="row2" id="cal-choice" hidden>
-        <button class="primary" id="cal-drive">סע בכל זאת</button>
+        <button class="primary" id="cal-drive">המשך לנסיעה</button>
         <button class="secondary" id="cal-retry">כייל שוב</button>
       </div>
       <button class="secondary" id="cal-cancel">ביטול</button>
@@ -77,6 +79,8 @@
         <h2 id="drive-title"></h2>
         <button class="iconbtn" data-go="advanced" aria-label="הגדרות היעד"><svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></button>
       </div>
+      <div class="notice bad" id="drive-fault" hidden role="alert"></div>
+      <div class="meter" id="drive-meter" hidden></div>
       <div class="notice" id="worth" hidden>התדר היה קרוב לסף במדידה האחרונה. עצירה של דקה כאן כנראה תשמע אותו.</div>
       <div class="notice" id="drive-note" hidden></div>
       <div class="field" id="hold-length" hidden>
@@ -99,16 +103,30 @@
     <div class="screen" data-screen="result" hidden>
       <div class="top"><h1 id="res-title">מחשב…</h1></div>
       <p class="hint" id="res-when" hidden></p>
-      <div class="facts" id="res-facts" hidden>
-        <div class="fact"><div class="v num" id="res-heard">0</div><div class="l">נשמע</div></div>
-        <div class="fact"><div class="v num" id="res-silent">0</div><div class="l">לא נשמע</div></div>
-        <div class="fact"><div class="v num" id="res-area">–</div><div class="l">קמ״ר (90%)</div></div>
-      </div>
+      <div class="notice bad" id="res-fault" hidden role="alert"></div>
+      <div class="meter" id="res-meter" hidden></div>
       <div class="notice good" id="res-plan" hidden></div>
       <a class="secondary linkbtn" id="res-nav" hidden target="_blank" rel="noopener noreferrer">נווט לנקודת המדידה המוצעת</a>
       <div class="notice" id="res-suspect" hidden></div>
       <div class="notice" id="res-truth" hidden></div>
-      <p class="hint">האזור הוא אזור חיפוש, לא מיקום של משדר. הנקודה בתוכו היא התא הסביר ביותר. ההנחה: משדר אחד בתדר הזה.</p>
+      <div class="legend" id="res-legend" hidden aria-label="מקרא המפה">
+        <span><i class="lg r90"></i>אזור חיפוש <span class="num">90%</span></span>
+        <span><i class="lg r50"></i><span class="num">50%</span></span>
+        <span><i class="lg mode"></i>התא הסביר ביותר</span>
+        <span><i class="lg heard"></i>נשמע</span>
+        <span><i class="lg silent"></i>לא נשמע</span>
+      </div>
+      <details id="res-how">
+        <summary>איך לקרוא את התוצאה</summary>
+        <ul class="how">
+          <li><b>האזור הכתום</b> הוא איפה לחפש. בסיכוי של <span class="num">90%</span> המשדר נמצא בתוכו; בחלק הכהה יותר, <span class="num">50%</span>.</li>
+          <li><b>הנקודה</b> היא התא הסביר ביותר בתוך האזור, לא מיקום המשדר. בדרך כלל היא רחוקה ממנו קילומטר עד כמה קילומטרים.</li>
+          <li><b>״פתוח לקצה״</b>: האזור מגיע לגבול השטח שנבדק. המדידות עדיין לא שוללות שהמשדר רחוק יותר, והשטח שמוצג הוא לכל הפחות.</li>
+          <li><b>למה האזור גדול</b>: נמדדת רק עוצמה, ועוצמה משתנה בכ-<span class="num">6</span> דציבל מרחוב לרחוב בלי קשר למרחק. מה שמקטין אותו: מקומות שבהם נשמע מכל הצדדים, ומדידות קרובות למשדר.</li>
+          <li id="how-emission"></li>
+          <li>ההנחה: משדר אחד קבוע בתדר הזה. כמה משדרים באותו תדר נותנים אזור חסר משמעות.</li>
+        </ul>
+      </details>
       <div class="row2">
         <button class="primary" id="res-drive">המשך לנסוע</button>
         <button class="secondary" id="res-refresh">חשב שוב</button>

@@ -134,6 +134,31 @@ a.linkbtn { display: grid; place-items: center; color: var(--accent); text-decor
 .fact { border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; }
 .fact .v { font-weight: 700; font-size: 20px; }
 .fact .l { color: var(--muted); font-size: 13px; }
+/* How far a campaign has got: three steps and the one thing missing now. */
+.meter { display: grid; gap: 8px; }
+.meter-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.mstep { border: 1px solid var(--line); border-radius: 12px; padding: 7px 10px; border-top: 4px solid var(--off); min-width: 0; }
+.mstep.part { border-top-color: var(--warn); }
+.mstep.done { border-top-color: var(--ok); }
+.mstep .v { font-weight: 700; font-size: 19px; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mstep .v small { font-weight: 400; font-size: 13px; color: var(--muted); }
+.mstep .l { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter-next { margin: 0; font-size: 15px; }
+.meter-next b { font-weight: 700; }
+.meter-stale { margin: 0; font-size: 14px; color: var(--warn); font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.lg { width: 16px; height: 12px; border-radius: 3px; flex: none; display: inline-block; }
+.lg.r90 { border: 2px dashed var(--region); background: color-mix(in srgb, var(--region) 14%, transparent); }
+.lg.r50 { border: 2px solid var(--region); background: color-mix(in srgb, var(--region) 35%, transparent); }
+.lg.mode { width: 12px; height: 12px; border-radius: 50%; background: var(--region); border: 2px solid #fff; box-shadow: 0 0 0 1px var(--line); }
+.lg.heard, .lg.silent { width: 12px; height: 12px; border-radius: 50%; background: var(--ok); }
+.lg.silent { background: var(--off); }
+.how { margin: 8px 0 0; padding-inline-start: 18px; display: grid; gap: 6px; font-size: 14.5px; }
+.notice .what { font-weight: 700; display: block; }
+.notice .detail { display: block; color: var(--muted); font-size: 13px; margin-top: 4px; direction: ltr; text-align: start; unicode-bidi: plaintext; overflow-wrap: anywhere; }
+.hud .warnv .v { color: var(--warn); }
+button.inline { display: block; width: auto; margin-top: 8px; padding: 8px 14px; min-height: 0; }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .row2.pick { grid-template-columns: 2fr 1fr; }
 

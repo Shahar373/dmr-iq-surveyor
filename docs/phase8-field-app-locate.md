@@ -382,6 +382,47 @@ composes the existing `/api/...` calls.
 Not done, deliberately: sharing or exporting a result from this page (the classic app exports
 KML/GPX), and a confirmation before *Stop* (a stopped drive is resumed with one tap).
 
+## 10. Second pass: what the owner said gets in the way (2026-12-07)
+
+After the first pass the owner was asked how the page is used and what bothers. The answers: the
+page is used **alone, while driving, with the phone on a mount**; the target transmits in dense
+trains of 30 ms bursts (30 on / 30 off) that come **every few minutes**
+([`phase8-burst-emitter-feasibility.md`](phase8-burst-emitter-feasibility.md), section 1.1); and
+four things get in the way. Each is answered below. As before, everything is in
+`web/static/locate.{html,js,css}`; no endpoint, table or CLI changed.
+
+| the owner said | what the page does now |
+|---|---|
+| **Calibration: "not clear what happened and what to do"** | every outcome is one bold sentence on what happened and one on what to do, with the gain that is in force, and the usual next step is the filled button (retry for a failure, "המשך לנסיעה" otherwise). The Pi's own text stays below in small print. A failure that names the receiver says to check its USB cable |
+| **Calibration: "the transmitter is not on the air during the calibration"** | for an `intermittent` target a calibration from the noise floor is the *expected* outcome, not a question: the page says the gain was set, speaks it and goes on to the drive by itself. Only a `continuous` target that was not heard still asks (retry here, or drive on). The calibration hint says so before it starts |
+| **During the drive: a measure of "how much is still missing"** | three cells on the drive and result screens, each grey / amber / green: places where the target was heard ("6 of ~10"), how far around the region they spread (under 90° "one side only", 90–180° partial, more is done), and the region (none / open "2,455+ km²" / closed). Under them one sentence, "מה חסר:", names the single most useful next thing. The numbers come from the last solve; places heard since are counted live and the page says "N more since the calculation — press update" (the region itself is still computed only on request) |
+| **The result: "not clear how to read it"** | a legend under the map (90 % search region, 50 %, most likely cell, heard, not heard), the plan worded as "לאן עכשיו", and a folded "איך לקרוא את התוצאה": the transmitter is somewhere in the region, not at a point; what open and closed mean; what this target's emission type does to the region. One sentence of it is spoken when a result arrives |
+| **The result: "the region is too large"** | the page cannot make it smaller, and says what would: the "מה חסר" sentence (a new direction before more places on the same side), and, after a second solve, by how much the last drive changed the area. The size itself is a limit of the method: section "limits" below |
+| **Faults: GPS with no reception or poor accuracy** | home: a missing position blocks Start with its cause (USB GPS not found / not opening / searching, with the satellite count); a poor one (under 5 satellites or HDOP over 4) only warns, since a position error of up to 250 m does not change a region (Stage 3.2). Drive: a notice counting the seconds without a position, that measurements without one are not kept, the cause, a button to use the phone's GPS (https only) and a spoken reminder once a minute; the HUD says "דיוק נמוך" |
+| **Faults: the receiver is not found or hangs** | home: the reason above Start and a "בדוק שוב את המקלט" button (`POST /api/device/rescan`), instead of waiting for the registry's backoff. A drive that ends by itself says why (the receiver, the GPS, or the Pi's own error text for anything else), that the measurements were kept and what to do, in a notice on the result screen and in speech, and asks the registry to rescan |
+
+Also, since the page is used hands-free: a finished hold now says what it found ("כאן נשמע, 10
+דציבל" / "כאן היה שקט"), the chosen hold length is remembered between drives, and the note on why
+to stop goes away after the first hold.
+
+**The meter's thresholds are rules of thumb, not a solver output.** "About ten places" comes from
+the calibration scenarios (regions stop shrinking quickly past roughly ten detections that
+surround the emitter); 90° is the solver's own `min_azimuth_span_deg`. The meter never says the
+transmitter was found, and a green third cell means only that the region closed.
+
+**Limits, stated to the owner as they are.**
+
+- *The region is large because of the method, not the page.* A level-only fix under ~6 dB of
+  shadowing leaves a 90 % region of tens of km² or more, and an `intermittent` target's region
+  stays open because its silences are ignored. What would shrink it is estimator work: absences
+  that count in proportion to the hold (stage B3 of the burst study) and bearings (Stage 5).
+- *A receiver that stops delivering samples without the drive failing cannot be seen by the
+  page.* `/api/live` reports the drive's counters only when it ends. Showing "no window for N
+  seconds" needs one additive field there; it was not added in this pass, which kept to the
+  static files.
+- *Not chosen by the owner, so not done:* a hold that starts by itself, spoken guidance to the
+  next point, a result that updates by itself.
+
 ### `scripts/dev_locate_sim.py`
 
 Serves the real field app with the three seams the tests already use replaced by a simulation: a
@@ -393,3 +434,8 @@ was found and checked, and it is the quickest way to try a change to the page wi
 
     python scripts/dev_locate_sim.py --speedup 3
     python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20   # a bursty target
+
+Faults can be staged, which is how section 10 was checked: `--no-receiver-for SECONDS` (the
+receiver appears late), `--receiver-fail-after SECONDS` (it stops answering once, mid-drive),
+`--gps-outage START,LENGTH` (no fix for a while in each drive) and `--gps-poor` (4 satellites,
+HDOP 6.5).
