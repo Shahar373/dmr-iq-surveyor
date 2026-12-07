@@ -423,6 +423,43 @@ transmitter was found, and a green third cell means only that the region closed.
 - *Not chosen by the owner, so not done:* a hold that starts by itself, spoken guidance to the
   next point, a result that updates by itself.
 
+## 11. A target declared intermittent is followed for bursts (2026-12-07)
+
+The owner's target is a trunked site's downlink that transmits in bursts whose pattern is not
+known, and asked for enough to start without knowing it. So the drive now measures the pattern
+instead of being told it ([`phase8-burst-emitter-feasibility.md`](phase8-burst-emitter-feasibility.md),
+section 10). For a target declared **intermittent**, and for no other:
+
+- `FieldService.live_settings` sets `LiveSettings.burst_frequency_hz` / `burst_bandwidth_hz` from
+  the target. The live session then follows that one channel over every sample of each window it
+  analyses (`survey.burst`), beside the spectrum it always took.
+- Each bin and hold carries the result in its run's `settings_json["burst"]` and in the bin
+  report: whether the channel was on, its level while on, and the pattern (burst length, burst
+  period, transmission length and interval, share of the time on the air).
+- `geo.emitters.build_emitter_run_measurements` reads it for an emitter declared intermittent:
+  such a measurement is *heard* when the followed channel was on, even if the averaged spectrum
+  found nothing (`heard_by_envelope_only`), and its level is the level while on
+  (`level_while_on`). A run without the key, and every continuous emitter, is derived exactly as
+  before.
+- `/api/live` → `target.last_bin` says the same thing the measurement will (`_target_in_bin`),
+  and adds `burst` with the pattern. Additive: nothing that read the payload before reads it.
+
+On the page: under the meter, "הדפוס שנמדד: bursts של 121 מ״ש · שידור כל 1.9 ש׳ · באוויר 5.4%
+מהזמן", from the last place the target was heard; after a hold, the spoken result adds how long
+the target was on the air ("שידר 11 שניות מתוך 60"); and "worth stopping here" is no longer said
+of a bin that already heard the target.
+
+Three things to know in the field:
+
+- **Start a new campaign for a target that already has drive bins** ("התחל מחדש" in the target's
+  settings). Earlier bins of an intermittent target hold window-averaged levels, which read low
+  by an amount that depended on the pattern; the new ones do not.
+- **The Pi's CPU is not measured.** On a desktop core the followed channel costs about 6–8 ms per
+  second of IQ. The drive reports what it spent in `stats.burst_seconds_spent` over
+  `stats.burst_windows`; if that approaches a second per window the stream will fall behind.
+- **Silences still do not count.** An intermittent target's region stays open as before (stage B3
+  of the study). What changed is that the target is heard much more often, and at the right level.
+
 ### `scripts/dev_locate_sim.py`
 
 Serves the real field app with the three seams the tests already use replaced by a simulation: a

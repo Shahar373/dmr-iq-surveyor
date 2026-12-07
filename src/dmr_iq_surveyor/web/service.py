@@ -75,6 +75,7 @@ from dmr_iq_surveyor.project.manifest import (
     load_campaign_manifest,
 )
 from dmr_iq_surveyor.reference.store import list_sites
+from dmr_iq_surveyor.survey.burst import burst_for_frequency
 from dmr_iq_surveyor.survey.curation import superseded_analysis
 from dmr_iq_surveyor.survey.pipeline import DEFAULT_DATABASE_PATH, DriveViewSettings, run_survey
 from dmr_iq_surveyor.survey.profiles import (
@@ -455,17 +456,42 @@ def _target_in_bin(info: dict[str, Any], target: dict[str, Any]) -> dict[str, An
         error = abs(float(level["frequency_hz"]) - float(target["frequency_hz"]))
         if error <= float(target["tolerance_hz"]) and error < best_error:
             best, best_error = level, error
-    heard = best is not None
-    return {
+    # An intermittent target's channel is also followed for bursts; what that
+    # heard counts as `build_emitter_run_measurements` will count it.
+    burst = (
+        burst_for_frequency(
+            {"burst": info.get("burst")}, float(target["frequency_hz"]),
+            float(target["tolerance_hz"]),
+        )
+        if target.get("emission") == "intermittent"
+        else None
+    )
+    burst_heard = (
+        burst is not None and bool(burst.get("detected")) and burst.get("level_db") is not None
+    )
+    heard = best is not None or burst_heard
+    status = {
         "survey_run_id": info.get("survey_run_id"),
         "heard": heard,
         "level_db": (
-            None if best is None
+            round(float(burst["level_db"]), 1) if burst_heard
+            else None if best is None
             else best["excess_snr_db"] if best.get("excess_snr_db") is not None
             else best["snr_db"]
         ),
         "absence_is_evidence": heard or target.get("emission") != "intermittent",
     }
+    if burst is not None:
+        # The pattern, as measured: nothing here was declared by anyone.
+        status["burst"] = {
+            key: burst.get(key)
+            for key in (
+                "on_fraction", "on_seconds", "listened_seconds", "bursts", "burst_ms_median",
+                "burst_period_ms_median", "transmissions", "transmission_seconds_median",
+                "transmission_seconds_max", "transmission_interval_seconds_median",
+            )
+        }
+    return status
 
 
 class FieldService:
@@ -1902,6 +1928,14 @@ class FieldService:
                 given.get("frames_per_window", self.settings.live_frames_per_window)
             ),
         )
+        # A Locate target declared intermittent is also followed sample by
+        # sample (`survey.burst`): the drive then hears bursts the spectrum's
+        # frames miss, reads the level while the target is on, and learns the
+        # pattern instead of being told it. Every other drive is unchanged.
+        target = self.locate_active()
+        if target is not None and target.get("emission") == "intermittent":
+            settings.burst_frequency_hz = float(target["frequency_hz"])
+            settings.burst_bandwidth_hz = float(target.get("channel_bandwidth_hz") or 12_500.0)
         settings.validate()
         return settings
 
@@ -1985,7 +2019,12 @@ class FieldService:
                 if abs(cc_hz - frequency) <= self._live_cc_tolerance_hz:
                     sites[site_key] = max(sites.get(site_key, -99.0), float(entry["p95_snr_db"]))
             # The Locate target counts like a registry control channel: it is
-            # the one channel this drive exists to measure.
+            # the one channel this drive exists to measure. Not when the bin
+            # already heard it -- a followed channel's bursts can be heard
+            # while the averaged spectrum sits just under its gate, and
+            # "stop here to hear it" would then be said of something heard.
+            if (latest.get("target") or {}).get("heard"):
+                continue
             if target is not None and abs(target["frequency_hz"] - frequency) <= target[
                 "tolerance_hz"
             ]:

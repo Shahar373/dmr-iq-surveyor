@@ -49,6 +49,12 @@ from dmr_iq_surveyor.live.bins import (
     adaptive_bin_size_m,
 )
 from dmr_iq_surveyor.spectrum.core import SpectrumSettings
+from dmr_iq_surveyor.survey.burst import (
+    BurstSettings,
+    TargetEnvelope,
+    level_offset_db,
+    summarise_bursts,
+)
 from dmr_iq_surveyor.survey.discovery import (
     accumulate_segment_spectrum,
     observations_from_segments,
@@ -171,6 +177,13 @@ class LiveSettings:
     # stopped and filled as before, so a parked measurement still lands.
     # Off by default, which keeps the behaviour every earlier drive had.
     spread_windows_over_bin: bool = False
+    # One channel to follow sample by sample for bursts (`survey.burst`), in
+    # addition to everything above. None, the default, measures nothing more
+    # than every earlier drive did. Set for a Locate target declared
+    # intermittent: its pattern is then learned from the air, and its level
+    # is taken while it is on instead of averaged with its silences.
+    burst_frequency_hz: float | None = None
+    burst_bandwidth_hz: float = 12_500.0
 
     def travel_limit_m(self) -> float:
         if self.max_window_travel_m is not None:
@@ -248,6 +261,11 @@ class LiveSettings:
             raise ValueError("frames_per_window must be at least 1")
         if self.sample_rate_hz <= 0 or self.center_frequency_hz <= 0:
             raise ValueError("sample rate and centre frequency must be positive")
+        if self.burst_frequency_hz is not None:
+            if self.burst_bandwidth_hz <= 0:
+                raise ValueError("burst_bandwidth_hz must be positive")
+            if abs(self.burst_frequency_hz - self.center_frequency_hz) >= self.sample_rate_hz / 2:
+                raise ValueError("burst_frequency_hz lies outside the capture")
 
     def to_device_settings(self) -> DeviceSettings:
         return DeviceSettings(
@@ -319,6 +337,11 @@ class LiveStats:
     hold_seconds_left: float = 0.0
     observations_written: int = 0
     overflow_count: int = 0
+    # Windows whose samples were also followed for bursts of one channel,
+    # and what that cost: on a Pi it has to stay well under a second per
+    # second, and this is how to see that it does.
+    burst_windows: int = 0
+    burst_seconds_spent: float = 0.0
     # True when no campaign anchor was configured and the grid fell back to
     # the drive's own first fix. Reported so a campaign does not silently
     # end up with one coordinate frame per drive.
@@ -416,6 +439,27 @@ class LiveSession:
         self._hold_span_m: float = 0.0
         self._to_analyse: queue.Queue[BinVisit | None] | None = None
         self._analysed: queue.Queue[tuple[BinVisit, Any] | None] = queue.Queue()
+        # The declared channel's envelope, if one is followed, and where each
+        # window sits in time so its bursts can be strung together.
+        self._envelope: TargetEnvelope | None = None
+        self._burst_level_offset = 0.0
+        self._window_ordinal = 0
+        if settings.burst_frequency_hz is not None:
+            self._envelope = TargetEnvelope(
+                frequency_hz=settings.burst_frequency_hz,
+                sample_rate_hz=settings.sample_rate_hz,
+                center_frequency_hz=settings.center_frequency_hz,
+                settings=BurstSettings(bandwidth_hz=settings.burst_bandwidth_hz),
+            )
+            # Stated over the width the detector integrates, so the number
+            # means what `excess_snr_db` means for a carrier.
+            detection = band.detection_settings()
+            resolution = settings.sample_rate_hz / settings.fft_size
+            half_width = detection.integration_width_hz / 2.0 + detection.merge_tolerance_hz
+            self._burst_level_offset = level_offset_db(
+                self._envelope.level_width_hz,
+                (round(2.0 * half_width / resolution) + 1) * resolution,
+            )
 
     # -- the loop ----------------------------------------------------------
 
@@ -541,9 +585,19 @@ class LiveSession:
     def _fresh(self, fix: Position) -> bool:
         return self.clock() - fix.at <= self.settings.max_position_age_seconds
 
+    def _follow_bursts(self, samples: np.ndarray, visit: BinVisit) -> None:
+        """The declared channel's on-stretches in this window, kept with the visit."""
+        if self._envelope is None:
+            return
+        started = time.perf_counter()
+        visit.bursts.append(self._envelope.measure(samples, ordinal=self._window_ordinal))
+        self.stats.burst_windows += 1
+        self.stats.burst_seconds_spent += time.perf_counter() - started
+
     def _consume_window(
         self, samples: np.ndarray, started_at: Position | None, connection: Any
     ) -> None:
+        self._window_ordinal += 1
         ended_at = self.position_provider()
         if ended_at is None or started_at is None or not self._fresh(ended_at):
             # Recorded, not guessed at. A window with no fresh fix cannot be
@@ -665,6 +719,7 @@ class LiveSession:
         spectrum = self._analyse(samples)
         if spectrum is None:
             return
+        self._follow_bursts(samples, self._visit)
         self._visit.spectra.append(spectrum)
         self._visit.latitudes.append(position.latitude)
         self._visit.longitudes.append(position.longitude)
@@ -780,6 +835,7 @@ class LiveSession:
         assert visit is not None and self._hold_until is not None
         spectrum = self._analyse(samples, self.settings.hold_frames_per_window)
         if spectrum is not None:
+            self._follow_bursts(samples, visit)
             visit.spectra.append(spectrum)
             visit.latitudes.append(at.latitude)
             visit.longitudes.append(at.longitude)
@@ -946,6 +1002,17 @@ class LiveSession:
         )
         spread = visit.spread_m()
         span = visit.span_target_m or self.settings.bin_size_m
+        burst = (
+            summarise_bursts(
+                visit.bursts,
+                frequency_hz=self._envelope.frequency_hz,
+                settings=self._envelope.settings,
+                window_seconds=self.settings.window_seconds,
+                level_offset=self._burst_level_offset,
+            )
+            if self._envelope is not None and visit.bursts
+            else None
+        )
         # `spread` is the furthest window from the centroid, so the road
         # covered is about twice it. Under half the span is a measurement of
         # a spot filed as a stretch (Phase 8, Stage 3.3); written down so the
@@ -1004,6 +1071,9 @@ class LiveSession:
                 "under_spanned": under_spanned,
                 "spread_windows_over_bin": self.settings.spread_windows_over_bin,
                 "place_key": place_key,
+                # Only for a drive that followed a channel: a run without the
+                # key is read exactly as it always was.
+                **({"burst": burst} if burst is not None else {}),
             },
             gps_latitude=latitude,
             gps_longitude=longitude,
@@ -1064,6 +1134,7 @@ class LiveSession:
                         for observation in detection["observations"]
                     ],
                     "near_threshold": detection.get("near_threshold", []),
+                    **({"burst": burst} if burst is not None else {}),
                     "spread_m": round(spread, 1),
                     "bins_written": self.stats.bins_written,
                     "holds_written": self.stats.holds_written,

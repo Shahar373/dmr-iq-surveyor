@@ -38,6 +38,7 @@ from dmr_iq_surveyor.geo.emitters import (
 from dmr_iq_surveyor.geo.measurements import MeasurementSettings
 from dmr_iq_surveyor.geo.model import SolveSettings
 from dmr_iq_surveyor.inspection import write_json
+from dmr_iq_surveyor.survey.burst import profile_recording
 
 emitter_app = typer.Typer(
     no_args_is_help=True,
@@ -278,6 +279,106 @@ def emitter_solve(
     )
     if "output_dir" in report:
         console.print(f"Reports written under {report['output_dir']}/reports")
+
+
+
+def _pattern_row(summary: dict) -> list[str]:
+    def text(value: object, unit: str = "") -> str:
+        return "-" if value is None else f"{value:g}{unit}"
+
+    return [
+        f"{summary['frequency_hz'] / 1e6:.5f}",
+        f"{100.0 * summary['on_fraction']:.1f} %" if summary["detected"] else "not heard",
+        text(summary["burst_ms_median"], " ms"),
+        text(summary["burst_period_ms_median"], " ms"),
+        str(summary["transmissions"]),
+        text(summary["transmission_seconds_median"], " s"),
+        text(summary["transmission_seconds_max"], " s"),
+        text(summary["transmission_interval_seconds_median"], " s"),
+        "-" if summary["level_db"] is None else f"{summary['level_db']:.1f} dB",
+    ]
+
+
+@emitter_app.command("burst-profile")
+def emitter_burst_profile(
+    recording: Annotated[Path, typer.Argument(help="An IQ recording (RIFF/WAVE with its tuning)")],
+    frequency_mhz: Annotated[
+        list[float] | None,
+        typer.Option("--frequency-mhz", help="A channel to follow; may be given several times"),
+    ] = None,
+    scan: Annotated[
+        bool,
+        typer.Option("--scan", help="Also list every channel in the capture that was on at all"),
+    ] = False,
+    bandwidth_hz: Annotated[float, typer.Option("--bandwidth-hz", help="Channel width")] = 12_500.0,
+    max_seconds: Annotated[
+        float | None, typer.Option("--max-seconds", help="Analyse only this much of the recording")
+    ] = None,
+    iq_order: Annotated[str, typer.Option("--iq-order", help="IQ or QI")] = "IQ",
+    output: Annotated[
+        Path | None, typer.Option("--output", help="Write the full report here as JSON")
+    ] = None,
+) -> None:
+    """When a channel is on the air and how strong it is while it is.
+
+    Follows each channel sample by sample and reports its bursts: how long
+    one lasts, how often they and whole transmissions come, what share of the
+    time the channel was on, and its S/N while on. Nothing about the
+    transmitter needs to be known; with --scan not even its frequency.
+    Nothing is decoded and the recording is only read.
+    """
+    if not frequency_mhz and not scan:
+        raise typer.BadParameter("give --frequency-mhz, --scan, or both")
+    try:
+        report = profile_recording(
+            recording,
+            frequencies_hz=[value * 1e6 for value in frequency_mhz or []],
+            scan=scan,
+            bandwidth_hz=bandwidth_hz,
+            max_seconds=max_seconds,
+            assumed_iq_order=iq_order,
+        )
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    def table(title: str, rows: list[dict]) -> None:
+        shown = Table(title=title)
+        for heading in (
+            "MHz", "on air", "burst", "period", "tx", "tx length", "longest", "tx every",
+            "S/N on",
+        ):
+            shown.add_column(heading, justify="right", no_wrap=True)
+        for summary in rows:
+            shown.add_row(*_pattern_row(summary))
+        console.print(shown)
+
+    console.print(
+        f"{report['seconds_analysed']:g} s analysed at {report['center_frequency_hz'] / 1e6:.4f} MHz, "
+        f"{report['sample_rate_hz'] / 1e6:g} MS/s, in {report['cost_seconds']:g} s"
+    )
+    if report["channels"]:
+        table("Declared channels", report["channels"])
+    if "scan" in report:
+        found = report["scan"]["found"]
+        if found:
+            table(
+                f"Channels that were on, of {report['scan']['channels_looked_at']} looked at "
+                "(level approximate)",
+                found,
+            )
+        else:
+            console.print(
+                f"No channel of {report['scan']['channels_looked_at']} looked at was on."
+            )
+    console.print(
+        "[dim]burst / period: one burst, and the spacing of bursts inside a transmission. "
+        "tx: transmissions; bursts less than half a second apart are one. "
+        "Energy in a channel, attributed by frequency; nothing was decoded.[/dim]"
+    )
+    if output is not None:
+        write_json(output, report)
+        console.print(f"Report written to {output}")
 
 
 def calibrate_command(

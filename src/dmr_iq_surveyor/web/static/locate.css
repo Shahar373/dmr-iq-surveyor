@@ -144,6 +144,8 @@ a.linkbtn { display: grid; place-items: center; color: var(--accent); text-decor
 .mstep .v small { font-weight: 400; font-size: 13px; color: var(--muted); }
 .mstep .l { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meter-next { margin: 0; font-size: 15px; }
+.pattern { margin: 0; font-size: 14px; color: var(--muted); }
+.pattern b { color: var(--ink, inherit); font-weight: 600; }
 .meter-next b { font-weight: 700; }
 .meter-stale { margin: 0; font-size: 14px; color: var(--warn); font-weight: 600; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); }

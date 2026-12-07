@@ -69,6 +69,7 @@ from dmr_iq_surveyor.geo.solver import (
 )
 from dmr_iq_surveyor.geo.store import connect_geo_database
 from dmr_iq_surveyor.inspection import write_json
+from dmr_iq_surveyor.survey.burst import burst_for_frequency
 from dmr_iq_surveyor.survey.pipeline import DEFAULT_DATABASE_PATH
 from dmr_iq_surveyor.survey.scope import WHOLE_DATABASE, CampaignScope
 
@@ -77,6 +78,11 @@ EMISSION_INTERMITTENT = "intermittent"
 EMISSIONS = (EMISSION_CONTINUOUS, EMISSION_INTERMITTENT)
 
 ATTRIBUTION_FREQUENCY_MATCH = "frequency_match"
+# Quality flags of a measurement taken from a run that followed the emitter's
+# channel for bursts (`survey.burst`).
+FLAG_LEVEL_WHILE_ON = "level_while_on"
+FLAG_HEARD_BY_ENVELOPE_ONLY = "heard_by_envelope_only"
+FLAG_LEVEL_WINDOW_AVERAGE = "level_window_average"
 ATTRIBUTION_AMBIGUOUS_NEIGHBOUR = "ambiguous_neighbour"
 
 # An intermittent emitter that was not heard at a stop may simply not have
@@ -445,7 +451,21 @@ def build_emitter_run_measurements(
             )
 
         observation = _nearest_observation(observations, frequency_hz, tolerance_hz)
-        detected = observation is not None
+        # A drive that followed this channel sample by sample (`survey.burst`)
+        # says more about an intermittent emitter than the averaged spectrum
+        # can: it hears bursts the spectrum's few frames miss, and its level
+        # is the level while the emitter was on. Read only for an emitter
+        # declared intermittent, and only from a run that carries it, so every
+        # other measurement is derived exactly as before.
+        burst = (
+            burst_for_frequency(run_settings, frequency_hz, tolerance_hz)
+            if emitter["emission"] == EMISSION_INTERMITTENT
+            else None
+        )
+        burst_heard = (
+            burst is not None and bool(burst.get("detected")) and burst.get("level_db") is not None
+        )
+        detected = observation is not None or burst_heard
         covered = _covered(run, frequency_hz, resolved.passband_guard_hz)
 
         if run_excluded is not None and (excludes_detections or not detected):
@@ -484,7 +504,20 @@ def build_emitter_run_measurements(
             flags.append("detection_from_excluded_run")
         if run_settings.get("under_spanned"):
             flags.append("under_spanned_bin")
-        if observation is not None and observation_level(observation, resolved.level_metric)[1]:
+        if burst_heard:
+            flags.append(FLAG_LEVEL_WHILE_ON)
+            if observation is None:
+                flags.append(FLAG_HEARD_BY_ENVELOPE_ONLY)
+        elif burst is not None and observation is not None:
+            # The spectrum found it and the envelope did not: a weak, steady
+            # signal. Its level is the window average, which for a carrier is
+            # the level; said so that the two kinds can be told apart.
+            flags.append(FLAG_LEVEL_WINDOW_AVERAGE)
+        if (
+            not burst_heard
+            and observation is not None
+            and observation_level(observation, resolved.level_metric)[1]
+        ):
             flags.append(FLAG_LEVEL_DERIVED)
         if observation is not None:
             if observation.get("edge_warning"):
@@ -510,7 +543,9 @@ def build_emitter_run_measurements(
                 "position_sigma_m": position_sigma,
                 "detected": detected,
                 "level_db": (
-                    observation_level(observation, resolved.level_metric)[0]
+                    float(burst["level_db"])
+                    if burst_heard
+                    else observation_level(observation, resolved.level_metric)[0]
                     if observation is not None
                     else None
                 ),

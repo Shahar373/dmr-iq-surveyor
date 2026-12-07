@@ -737,6 +737,22 @@ An `intermittent` emitter's non-detections are kept with the reason `absence_not
 used: not hearing it may only mean it was off. Two declared emitters within tolerance of each other
 are both `ambiguous`, never guessed.
 
+A transmitter that sends in bursts (a beacon, a TDMA slot, a trunked site whose channels come and
+go) does not have to be described beforehand. `geo emitter burst-profile` follows a channel of a
+recording sample by sample and reports what it does: how long a burst lasts, how often bursts and
+whole transmissions come, what share of the time it is on, and its S/N while on. With `--scan` it
+asks the same of every channel step in the capture and lists the ones that were on at all, so not
+even the frequency has to be known:
+
+```bash
+dmr-surveyor geo emitter burst-profile capture.wav --frequency-mhz 469.350 --scan --output profile.json
+```
+
+A live drive does the same for a Locate target declared `intermittent`: its bursts are heard even
+when the averaged spectrum misses them, and its level is the level while it is on, whatever the
+pattern. Nothing is decoded. See
+[`docs/phase8-burst-emitter-feasibility.md`](docs/phase8-burst-emitter-feasibility.md), section 10.
+
 Stops closer together than `--shadowing-correlation-m` (default 500 m) share their shadow fading
 and are counted as less than one independent measurement each. Without this, dense drive data gave
 90 % regions that held the transmitter only 30–50 % of the time in simulation.

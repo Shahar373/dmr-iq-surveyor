@@ -30,12 +30,25 @@ FFT frame scheme that looks at a fifth of the time:
                           average to about 1 ms): which bursts does it see,
                           at what level, and what does it cost to compute?
 
+A fourth measures what was then built from those prototypes
+(`dmr_iq_surveyor.survey.burst`, which a Locate drive uses for a target
+declared intermittent), against the existing path on the very same samples:
+
+    --experiment follow   whole one-second windows of a keyed carrier, given
+                          both to the detector and to the followed channel:
+                          how often each hears it in a drive bin and in a
+                          hold, what level each reports, and whether the
+                          followed channel gets the burst length and the
+                          interval right without being told them.
+
     python scripts/measure_burst_detection.py --experiment window
     python scripts/measure_burst_detection.py --experiment dwell --trials 30
     python scripts/measure_burst_detection.py --experiment envelope --levels 6,10,20
+    python scripts/measure_burst_detection.py --experiment follow --levels 10,20 --trials 8
 
 Only the frames a window analyses are synthesised (24 x 16384 samples of the
-2,000,000 in a second) for the first two, so a run takes minutes.
+2,000,000 in a second) for the first two, so a run takes minutes. `follow`
+synthesises every sample and takes longer.
 """
 
 from __future__ import annotations
@@ -56,6 +69,7 @@ from dmr_iq_surveyor.geo.locate import (
     write_band_profile,
 )
 from dmr_iq_surveyor.spectrum.core import SpectrumSettings
+from dmr_iq_surveyor.survey.burst import TargetEnvelope, level_offset_db, summarise_bursts
 from dmr_iq_surveyor.survey.discovery import (
     accumulate_segment_spectrum,
     observations_from_segments,
@@ -384,6 +398,115 @@ def run_envelope(args: argparse.Namespace) -> list[dict]:
     return rows
 
 
+# -- what was built: the followed channel against the detector ----------------
+
+
+def run_follow(args: argparse.Namespace) -> list[dict]:
+    """The same whole windows through both paths. `on_db` is, as everywhere in
+    this file, the signal's excess over the noise in the detector's window
+    while the transmitter is on."""
+    bench = Bench(args)
+    rng = bench.rng
+    count = round(WINDOW_SECONDS * RATE)
+    when = np.arange(count) / RATE
+    shift = np.exp(2j * np.pi * (TARGET_HZ - CENTER_HZ) * when).astype(np.complex64)
+    envelope = TargetEnvelope(
+        frequency_hz=TARGET_HZ, sample_rate_hz=RATE, center_frequency_hz=CENTER_HZ
+    )
+    offset = level_offset_db(envelope.level_width_hz, bench.window_hz)
+
+    def window(index: int, on_db: float, burst_s: float, period_s: float, phase_s: float):
+        noise = (
+            rng.standard_normal(count, dtype=np.float32)
+            + 1j * rng.standard_normal(count, dtype=np.float32)
+        ) / np.float32(math.sqrt(2.0))
+        keyed = np.mod(index * WINDOW_SECONDS + when - phase_s, period_s) < burst_s
+        if keyed.any():
+            amplitude = math.sqrt(10.0 ** (on_db / 10.0) * bench.window_hz / RATE)
+            # 65 ms of carrier, repeated: its power and width are what matter
+            # here, and a two-million-point transform per window is not.
+            carrier = np.resize(
+                flat_carrier(rng, 131_072, args.width_hz).astype(np.complex64), count
+            )
+            noise = noise + (amplitude * carrier * shift * keyed).astype(np.complex64)
+        return noise
+
+    rows = []
+    cost: list[float] = []
+    for burst_s, period_s in args.trains:
+        for on_db in args.levels:
+            for label, windows in (("drive_bin", DRIVE_BIN_WINDOWS), ("hold", HOLD_WINDOWS)):
+                trials = args.trials if label == "drive_bin" else max(2, args.trials // 2)
+                existing, followed, bursts_ms, intervals_s = [], [], [], []
+                for _ in range(trials):
+                    phase = rng.uniform(0.0, period_s)
+                    spectra, measured = [], []
+                    for index in range(windows):
+                        samples = window(index, on_db, burst_s, period_s, phase)
+                        spectra.append(
+                            bench.spectrum([samples[at : at + FFT] for at in bench.starts])
+                        )
+                        started = time.perf_counter()
+                        measured.append(envelope.measure(samples, ordinal=index))
+                        cost.append(time.perf_counter() - started)
+                    level = bench.observe(spectra)
+                    if level is not None:
+                        existing.append(level)
+                    summary = summarise_bursts(
+                        measured, frequency_hz=TARGET_HZ, settings=envelope.settings,
+                        window_seconds=WINDOW_SECONDS, level_offset=offset,
+                    )
+                    if summary["detected"]:
+                        followed.append(summary["level_db"])
+                        bursts_ms.append(summary["burst_ms_median"])
+                        if summary["transmission_interval_seconds_median"] is not None:
+                            intervals_s.append(summary["transmission_interval_seconds_median"])
+                rows.append(
+                    {
+                        "experiment": "follow",
+                        "kind": label,
+                        "windows": windows,
+                        "on_db": on_db,
+                        "burst_s": burst_s,
+                        "period_s": period_s,
+                        "trials": trials,
+                        "p_burst_in_dwell": min(1.0, (windows + burst_s) / period_s),
+                        "detector_p_detect": len(existing) / trials,
+                        "detector_error_db_median": _median_minus(existing, on_db),
+                        "followed_p_detect": len(followed) / trials,
+                        "followed_error_db_median": _median_minus(followed, on_db),
+                        "followed_error_db_p10_p90": _spread(followed, on_db),
+                        "followed_burst_ms_median": (
+                            round(float(np.median(bursts_ms)), 1) if bursts_ms else None
+                        ),
+                        "followed_interval_s_median": (
+                            round(float(np.median(intervals_s)), 2) if intervals_s else None
+                        ),
+                    }
+                )
+                print(json.dumps(rows[-1]), flush=True)
+    # Noise alone, for as long as the longest dwell above, many times over.
+    false_alarms = 0
+    seconds = 600
+    for index in range(seconds):
+        samples = (
+            rng.standard_normal(count, dtype=np.float32)
+            + 1j * rng.standard_normal(count, dtype=np.float32)
+        ) / np.float32(math.sqrt(2.0))
+        false_alarms += bool(envelope.measure(samples, ordinal=index).runs)
+    rows.append(
+        {
+            "experiment": "follow",
+            "kind": "noise_only",
+            "seconds": seconds,
+            "seconds_with_a_false_burst": false_alarms,
+            "cpu_seconds_per_second_of_iq": round(float(np.median(cost)), 4),
+        }
+    )
+    print(json.dumps(rows[-1]), flush=True)
+    return rows
+
+
 def _median_minus(values: list[float], reference: float) -> float | None:
     return round(float(np.median(values)) - reference, 2) if values else None
 
@@ -406,7 +529,7 @@ def _trains(text: str) -> list[tuple[float, float]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--experiment", choices=["window", "dwell", "envelope"], default="window"
+        "--experiment", choices=["window", "dwell", "envelope", "follow"], default="window"
     )
     parser.add_argument(
         "--levels", type=lambda text: [float(v) for v in text.split(",")], default=[10.0, 20.0, 30.0],
@@ -434,6 +557,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.experiment == "envelope":
         rows = run_envelope(args)
+    elif args.experiment == "follow":
+        rows = run_follow(args)
     else:
         bench = Bench(args)
         rows = bench.run_window() if args.experiment == "window" else bench.run_dwell()

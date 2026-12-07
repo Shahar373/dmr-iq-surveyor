@@ -27,7 +27,13 @@ between bursts is.
 | any of the above, minutes apart | feasible in principle, slow in practice: each place needs a stand of about the gap between bursts | patience, or a second receiver left in place |
 | a trunked site that hops between its repeaters' frequencies (the owner's case, Capacity Plus: section 1.2) | **one frequency at a time works as above**, with beacons that read 2–9 dB low and minutes of silence while the site is active on another frequency | the site declared as one emitter on several frequencies (stage B5), and the gated level (B1) |
 
-So: **feasible for bursts of about a second and longer with the app as it is** (the usability pass
+**Since section 10 (2026-12-07) the rows above describe a target declared `continuous`, and
+recordings surveyed offline.** A Locate drive on a target declared `intermittent` now follows its
+channel sample by sample: bursts down to a few milliseconds are heard, the level is the level
+while on whatever the pattern, and the pattern is reported instead of having to be known. The
+last row (waiting for a transmitter that is minutes apart) is unchanged.
+
+So, as the study found it: **feasible for bursts of about a second and longer with the app as it is** (the usability pass
 of the same date put *intermittent* and a 1/3/5-minute hold on the main screens for this), and
 **feasible for shorter bursts after two additive measurement changes** whose prototypes are
 measured below. The estimator itself needs no change to give honest regions: where only
@@ -538,10 +544,10 @@ table or command) and each has to show its effect with `scripts/measure_burst_de
 
 | stage | change | expected effect (from the prototypes) | risk |
 |---|---|---|---|
-| **B1** gated level | per window, beside `average_db`: the on-frames' level and the fraction of frames on, from spectra the drive already has. Used as the level of an `intermittent` target | bursts ≥ 60 ms measured within ±0.5 dB instead of 2–10 dB low; weak 60–150 ms bursts detected | low: one more reduction, no new samples |
-| **B2** channel envelope | for the Locate target only: the power envelope of its channel over every sample, giving on-time, burst length and period per window | bursts down to ~2 ms; the burst pattern itself becomes a measurement | medium: a new pass over the IQ on the Pi (0.009 s/s here, untimed there); needs a proper filter |
+| **B1** gated level — *built, as part of B2 (section 10)* | per window, beside `average_db`: the on-frames' level and the fraction of frames on, from spectra the drive already has. Used as the level of an `intermittent` target | bursts ≥ 60 ms measured within ±0.5 dB instead of 2–10 dB low; weak 60–150 ms bursts detected | low: one more reduction, no new samples |
+| **B2** channel envelope — *built (section 10)* | for the Locate target only: the power envelope of its channel over every sample, giving on-time, burst length and period per window | bursts down to ~2 ms; the burst pattern itself becomes a measurement | medium: a new pass over the IQ on the Pi (0.009 s/s here, untimed there); needs a proper filter |
 | **B3** absences that count in proportion | an optional per-measurement probability that the emitter transmitted during the dwell (`q`, default 1 = today's continuous behaviour; `intermittent` without it = today's ignored). Set from the dwell and the pattern B1/B2 observed | with stands long enough for q ≥ 0.8: mode error about halved and regions that close again (section 4.4, finding 5). Little below q = 0.5 | medium: touches the solver's likelihood, so `geo calibrate` decides. A q wrong by 0.3 either way kept coverage at 88–97 % here |
-| **B4** the page | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
+| **B4** the page — *partly built: the measured pattern and the time on the air are shown and spoken* | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
 | **B5** an emitter on several frequencies | an optional list of further frequencies for one declared emitter (a trunked site's repeaters); a measurement is "heard" when any of them is, at the strongest gated level. One frequency = today's behaviour | a site that hops between its repeaters is heard on every pass instead of once in minutes, so it can be declared `continuous` and its regions close (section 1.2) | medium: attribution and the level model change, so `geo calibrate` decides; frequencies wider apart than one capture are out of reach |
 
 In general B1 is the first step: it is small, it is where the measured loss is largest for
@@ -564,7 +570,8 @@ beacon pattern from a recording, then B1 and B5, with B3 as the fallback.
   use twice the widest spread measured, as a stand-in.
 - **A transmitter that moves**, or several on one frequency (section 6, item 5).
 - **Frequency hopping.** One fixed frequency is the premise of Phase 8.
-- **The Raspberry Pi's CPU** for stage B2.
+- **The Raspberry Pi's CPU** for the followed channel (section 10): about 6–10 ms per second of
+  IQ on a desktop core, not timed on a Pi. The drive reports what it spent.
 - **Anything but level.** Time of arrival needs several synchronised receivers; bearings are
   Stage 5 of the main design and would help a bursty emitter exactly as much as a continuous one,
   per burst heard.
@@ -586,7 +593,137 @@ beacon pattern from a recording, then B1 and B5, with B3 as the fallback.
     python scripts/measure_burst_detection.py --experiment dwell --levels 20 --trials 20 \
         --trains 0.06/1.92,0.12/1.92,0.24/1.92,0.48/1.92
     python scripts/calibrate_burst_emitter.py --scenario closed30
+    # section 10: the built measurement against the detector, and a recording's pattern
+    python scripts/measure_burst_detection.py --experiment follow --levels 10,20 --trials 8 \
+        --seed 9 --trains 1/1,0.03/0.06,0.03/1.92,0.06/1.92,0.12/1.92,0.48/1.92
+    dmr-surveyor geo emitter burst-profile capture.wav --frequency-mhz 469.350 --scan
     python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20    # the page, on a bursty target
 
 The window and envelope tables use the default seed; `calibrate_burst_emitter.py` uses seed 11 and
 40 trials unless told otherwise.
+
+
+## 10. Built: a channel followed for its bursts (2026-12-07)
+
+The owner said the reception is of the site's downlink, that nothing else about the system is
+known yet, and asked for enough to start without that knowledge. What stood in the way of
+starting was not the estimator but the measurement: with an unknown pattern nobody can say
+whether a burst is long enough to be detected, or how far below its true level it reads. So the
+measurement was made independent of the pattern, and the pattern became something the system
+reports. Stages B1 and B2 of section 7 were built as one thing.
+
+### 10.1 What it is
+
+`dmr_iq_surveyor/survey/burst.py`. For one declared channel, over **every sample** of a window:
+
+1. the channel's power in bins of about a millisecond (a Hann-weighted filter two channel widths
+   of samples long, taken every half block: one matrix product per half, no oscillator the length
+   of the window);
+2. the noise, as the quietest of the channel's own median and those of four reference channels
+   5–11 channel widths away, so neither a neighbour's carrier nor the target itself is taken for
+   noise;
+3. the on-stretches: three or more bins in a row 4 dB over the noise, not counting bins in which
+   the reference channels rose too (an impulse across the band is not the channel being keyed);
+4. the **level while on**, from the bins inside the stretches, read from three filters half a
+   channel apart added together, which are flat across the channel, and stated over the width
+   the detector integrates so that it means what `excess_snr_db` means;
+5. the **pattern**: burst length, the spacing of bursts inside a transmission, the length of
+   transmissions and the interval between them (bursts less than half a second apart are one
+   transmission), and the share of the time on the air.
+
+Nothing is declared but the frequency and the channel width. Nothing is decoded.
+
+### 10.2 Where it is used
+
+- **A Locate drive on a target declared `intermittent`** follows the target's channel in every
+  window it analyses (`LiveSettings.burst_frequency_hz`, set by the field service). Each bin and
+  hold stores the result in its run's `settings_json["burst"]`. No table or column changed; a run
+  without the key is read as before.
+- **The emitter's measurement** (`geo.emitters.build_emitter_run_measurements`) is *heard* when
+  the followed channel was on, whether or not the averaged spectrum found anything, and its
+  level is the level while on. Flags: `level_while_on`, `heard_by_envelope_only`,
+  `level_window_average` (the rare bin the spectrum found and the envelope did not). Read only
+  for an emitter declared intermittent; a continuous emitter is measured exactly as it was.
+- **The page** shows the measured pattern under the meter and says after a hold how long the
+  target was on the air (`docs/phase8-field-app-locate.md`, section 11).
+- **A recording**: `dmr-surveyor geo emitter burst-profile RECORDING --frequency-mhz F [--scan]`
+  reports the same pattern file-in, artifact-out, through the memmap one window at a time. With
+  `--scan` it asks the question of every half-channel step the capture measures reliably and
+  lists the channels that were on at all — which is how a site's other frequencies can be found
+  without being told them. A 30 s, 2 MS/s recording with 250 channels scanned took 3 s here.
+
+### 10.3 Measured
+
+`scripts/measure_burst_detection.py --experiment follow`: whole one-second windows of a keyed
+carrier, the same samples through the detector and through the followed channel. 8 trials per
+drive bin (10 windows), 4 per hold (60 windows). "Heard" is drive bin / hold; the level error is
+against the true level while on.
+
+| the transmitter | on-level | detector: heard | detector: level error | followed: heard | followed: level error | measured burst | measured interval |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| continuous | 10 dB | 100 / 100 % | +1.5 dB | 100 / 100 % | 0.0 dB | – | – |
+| continuous | 20 dB | 100 / 100 % | +1.3 dB | 100 / 100 % | 0.0 dB | – | – |
+| 30 ms on / 30 ms off | 10 dB | 100 / 100 % | −1.2 dB | 100 / 100 % | 0.0 dB | 30.7 ms | – |
+| 30 ms on / 30 ms off | 20 dB | 100 / 100 % | −1.5 dB | 100 / 100 % | 0.0 dB | 30.7 ms | – |
+| 30 ms every 1.92 s | 10 dB | 0 / 0 % | – | 100 / 100 % | +0.1 dB | 30.7 ms | 1.92 s |
+| 30 ms every 1.92 s | 20 dB | 0 / 0 % | – | 100 / 100 % | 0.0 dB | 30.7 ms | 1.92 s |
+| 60 ms every 1.92 s | 10 dB | 38 / 100 % | −7.8 dB | 100 / 100 % | 0.0 dB | 60.5 ms | 1.92 s |
+| 60 ms every 1.92 s | 20 dB | 100 / 100 % | −9.4 dB | 100 / 100 % | 0.0 dB | 60.6 ms | 1.92 s |
+| 120 ms every 1.92 s | 10 dB | 88 / 100 % | −6.8 dB | 100 / 100 % | 0.0 dB | 121 ms | 1.92 s |
+| 120 ms every 1.92 s | 20 dB | 100 / 100 % | −7.6 dB | 100 / 100 % | 0.0 dB | 121 ms | 1.92 s |
+| 480 ms every 1.92 s | 10 dB | 100 / 100 % | −1.7 to −2.1 dB | 100 / 100 % | 0.0 dB | 481 ms | 1.92 s |
+| 480 ms every 1.92 s | 20 dB | 100 / 100 % | −2.0 to −2.8 dB | 100 / 100 % | 0.0 dB | 481 ms | 1.92 s |
+
+No on-stretch was found in 600 seconds of noise alone. The followed channel cost 6–10 ms per
+second of IQ on a desktop core.
+
+What the table says:
+
+- **The level no longer depends on the pattern.** The detector's reading of one and the same
+  transmitter spans 11 dB over these rows (+1.5 to −9.4); the followed channel's spans 0.1 dB.
+  A campaign that catches a beacon in one place and a call in another now holds one scale.
+- **Bursts the detector cannot see are heard**: every 30 ms beacon, in a drive bin as well as in
+  a hold, at 10 dB as at 20.
+- **The pattern comes out right** without being given: burst length within a millisecond, the
+  interval to the hundredth of a second.
+- The followed channel's spread here (a few hundredths of a dB) is the arithmetic's, not a
+  radio channel's: the synthetic carrier has the same power in every burst. Separately checked:
+  the level is within ±0.1 dB from 6 to 40 dB on-level and for signals 3 to 11 kHz wide, and
+  about +0.3 dB at 3 dB, where the weakest moments of the signal fall under the gate.
+
+The detector's "+1.3 to +1.5 dB" on a continuous carrier is not new and not an error of this
+work: its noise floor estimate sits about 1.3 dB under the mean noise, so every level it has
+ever reported carries that offset, and a constant offset is absorbed by the unknown transmit
+power. It does mean that **followed levels read about 1.3 dB under the detector's** for the
+same carrier, so bins from before and after should not share a campaign: start a new one.
+
+### 10.4 What this is enough for, and what it is not
+
+Enough to start on the owner's system with nothing known but one downlink frequency:
+
+1. Declare the frequency as a target, **intermittent**, and drive. While the site is active on
+   that frequency its beacons are heard in ordinary drive bins, at their true level. The page
+   shows what the bursts look like.
+2. When the page stops hearing it for minutes, the site has probably moved to another of its
+   frequencies (section 1.2). Stand with a hold of 3–5 minutes at the places that matter.
+3. Record a few minutes standing still (`capture`), and run `burst-profile --scan` on it: the
+   other channels that carry the same kind of bursts are the site's other frequencies, and the
+   pattern tells the beacon length and interval that section 1.2 could not find in any source.
+
+Not solved by this, in the order it will be felt:
+
+- **The site is on one of several frequencies at a time, and Locate follows one.** Hearing the
+  site on every pass needs its frequencies as one emitter (stage B5). The scan above is how to
+  learn them; B5 itself is not built.
+- **Silences still do not count** for an intermittent target, so regions stay open (stage B3).
+  With B5 the site could be declared continuous instead and B3 would not be needed.
+- **Moving and weak.** While driving, a signal within a few dB of the gate fades under it for
+  part of the time, and the level over what remains reads high; by the arithmetic of Rayleigh
+  fading about +1 dB at 10 dB and +2 dB at 6 dB, not measured here. Standing still it does not
+  arise. Levels near the edge of range are therefore better taken in a hold.
+- **A neighbour 12.5 kHz away** is attenuated by only about 8 dB in the level filters (the
+  detector's own window lets in as much). One transmitter per frequency, and none on the
+  adjacent channel bursting on its own schedule, is still the assumption.
+- **The Pi.** The cost is small on a desktop and unmeasured on the target hardware.
+- **Real signals.** Everything in 10.3 is synthetic. The first real recording put through
+  `burst-profile` is the test that counts.

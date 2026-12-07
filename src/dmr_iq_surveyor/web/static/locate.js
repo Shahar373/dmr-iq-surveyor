@@ -54,6 +54,7 @@ const S = {
   liveHeard: 0,          // places this drive has heard the target at
   heardAtSolve: null,    // ... and how many of them the region on screen knows of
   holdsSeen: null,       // holds the drive had written when last looked at
+  pattern: null,         // the target's burst pattern, as last measured
   picking: false,        // the next map tap sets the known position
 };
 
@@ -992,6 +993,7 @@ async function startDrive() {
   S.liveHeard = 0;
   S.heardAtSolve = 0;
   S.holdsSeen = 0;
+  S.pattern = null;
   $("#drive-fault").hidden = true;
   $("#drive-fault").dataset.key = "";
   enterDrive();
@@ -1235,12 +1237,17 @@ function renderDrive(payload) {
   if (written > S.holdsSeen) {
     S.holdsSeen = written;
     if (last) {
+      const onAir = last.burst && last.burst.on_fraction < 0.9 && last.burst.on_seconds >= 1
+        ? ` שידר ${Math.round(last.burst.on_seconds)} שניות מתוך ${Math.round(last.burst.listened_seconds)}.`
+        : "";
       speak(last.heard
-        ? `כאן נשמע, ${Math.round(last.level_db)} דציבל.`
+        ? `כאן נשמע, ${Math.round(last.level_db)} דציבל.${onAir}`
         : (last.absence_is_evidence ? "כאן לא נשמע." : "כאן היה שקט."));
     }
   }
   S.liveHeard = target ? target.heard : 0;
+  if (last && last.heard && last.burst && last.burst.bursts) S.pattern = last.burst;
+  renderPattern();
   // The note on why to stop has done its work once a stop has been made.
   if (((payload.hold || {}).holds_written || 0) > 0) $("#drive-note").hidden = true;
   renderDriveMeter();
@@ -1485,6 +1492,39 @@ function renderMeter(node, model, extra) {
 
 /* On the drive screen the meter is as old as the region on the map; say so
  * when the drive has heard the target somewhere new since. */
+/* The transmission pattern as the drive measured it. Nobody declared any of
+ * it: an intermittent target's channel is followed sample by sample, and
+ * this is what its bursts looked like at the last place it was heard. */
+function durationText(seconds) {
+  if (seconds < 1) return `${num(Math.round(seconds * 1000))} מ״ש`;
+  return `${num(seconds < 10 ? seconds.toFixed(1) : Math.round(seconds))} ש׳`;
+}
+
+function patternText(burst) {
+  if (!burst || !burst.bursts) return "";
+  if (burst.on_fraction >= 0.9) return "שידור רציף לאורך כל המדידה";
+  const parts = [];
+  const train = burst.burst_period_ms_median !== null && burst.burst_period_ms_median !== undefined;
+  parts.push(train
+    ? `bursts של ${durationText(burst.burst_ms_median / 1000)} כל ${durationText(burst.burst_period_ms_median / 1000)}`
+    : `bursts של ${durationText(burst.burst_ms_median / 1000)}`);
+  if (train && burst.transmission_seconds_median) {
+    parts.push(`כל שידור ${durationText(burst.transmission_seconds_median)}`);
+  }
+  if (burst.transmission_interval_seconds_median) {
+    parts.push(`שידור כל ${durationText(burst.transmission_interval_seconds_median)}`);
+  }
+  parts.push(`באוויר ${num(`${(100 * burst.on_fraction).toFixed(burst.on_fraction < 0.1 ? 1 : 0)}%`)} מהזמן`);
+  return parts.join(" · ");
+}
+
+function renderPattern() {
+  const node = $("#drive-pattern");
+  const text = S.screen === "drive" ? patternText(S.pattern) : "";
+  node.hidden = !text;
+  if (text) node.innerHTML = `<b>הדפוס שנמדד:</b> ${text}`;
+}
+
 function renderDriveMeter() {
   if (S.screen !== "drive" || !S.active) return;
   const result = S.lastResult && !S.lastResult.error ? S.lastResult : null;
