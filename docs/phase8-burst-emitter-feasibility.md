@@ -25,6 +25,7 @@ between bursts is.
 | bursts of 60 ms – 1 s | **detected, but measured low** by up to 10 dB, by an amount that depends on how the burst fell in the window. Range shrinks accordingly; weak bursts under ~150 ms are often missed | a level taken only while the transmitter is on (stage B1). Prototype: within ±0.5 dB |
 | bursts under ~60 ms, alone (not a fast train) | **not detected, at any signal strength.** The drive looks at 20 % of each second, and its detector needs the channel to stand out in more than one of 24 looks | a power envelope of the target's channel over every sample (stage B2). Prototype: 2 ms bursts, at 1 % of a core on a desktop CPU |
 | any of the above, minutes apart | feasible in principle, slow in practice: each place needs a stand of about the gap between bursts | patience, or a second receiver left in place |
+| a trunked site that hops between its repeaters' frequencies (the owner's case, Capacity Plus: section 1.2) | **one frequency at a time works as above**, with beacons that read 2–9 dB low and minutes of silence while the site is active on another frequency | the site declared as one emitter on several frequencies (stage B5), and the gated level (B1) |
 
 So: **feasible for bursts of about a second and longer with the app as it is** (the usability pass
 of the same date put *intermittent* and a 1/3/5-minute hold on the main screens for this), and
@@ -85,6 +86,100 @@ to come as a fast train, in which case nothing is needed to start measuring in t
   holds about as long as the gap, `q` is high enough for B3 to matter (section 4.4, finding 5).
 - Still unknown: how long one transmission lasts. If it is under about a second, a hold hears it
   in a single window and the level is diluted (section 3.1), and B1 becomes worth its small cost.
+
+### 1.2 The system behind the bursts: MOTOTRBO Capacity Plus
+
+The owner then said what the burst work is for: a **Capacity Plus** system (Motorola's
+single-site DMR trunking), "which transmits in bursts". That changes what the target *is* more
+than how a burst is detected, so it is set out here before anything is built on it.
+
+**What a Capacity Plus site puts on the air.** From public descriptions, not from a measurement
+of this system; the confidence of each line is stated.
+
+| | source and confidence |
+|---|---|
+| A site is several repeaters at one place, one frequency pair each | well established |
+| A repeater with no call de-keys ("hibernates") when its Subscriber Inactivity Timer expires: 6 s by default, 1–7 s | TRBOnet knowledge base |
+| One repeater at a time hosts the **rest channel** and, while idle, sends short **beacons** | TRBOnet knowledge base |
+| The beacon interval is programmable; about every 2 s is what is reported (1.92 s fits one published example) | a forum report and an inference from the rotation article: weak |
+| How long one beacon lasts | **not found** |
+| The rest channel **moves to another repeater** at the start of every call, and after a time-out with no calls (minutes) | cwh050 wiki; RadioReference wiki |
+| During a call the repeater is keyed until the inactivity timer runs out | same |
+| A keyed DMR repeater fills both time slots, so its output is continuous; a subscriber radio sends one 27.5 ms burst per 60 ms frame, which is exactly "30 on / 30 off" | the DMR air interface from memory; not checked against a source here |
+
+So on **one** frequency of such a site a receiver sees: beacons every couple of seconds for as
+long as the rest channel sits there, a continuous carrier for the length of a call, and nothing
+for minutes while the rest channel is on another repeater. That is the owner's "every few
+minutes".
+
+**Three consequences.**
+
+1. **Which side is being measured has to be settled first.** A train of 30 ms on / 30 ms off is
+   what a *subscriber radio* looks like on the repeater's input frequency; a repeater's output is
+   normally continuous while keyed. Subscriber radios are many, they move, and they share that
+   one frequency, so they are not a fixed emitter and section 6, item 5 applies in full: the
+   levels would be a mixture and the region meaningless. The fixed emitters of a Capacity Plus
+   site are its repeaters, on their **output** frequencies. If the 30 / 30 pattern was seen on an
+   output frequency, then the beacon itself is sent on one slot, which the sources above neither
+   say nor exclude. A few minutes of IQ recorded standing still settles it (below).
+
+2. **A site is one place on several frequencies, and Locate knows one frequency.** Today a
+   target is one frequency with one campaign (`emitter_targets.frequency_hz`). A stand at which
+   frequency A was silent because the rest channel was on B is a "silent" stand. Yet the site as
+   a whole is never silent for longer than one beacon interval. If the repeaters' output
+   frequencies were declared as *one* emitter, heard when any of them is heard, a ten-second
+   drive bin would catch a beacon nearly every time, the emitter could honestly be declared
+   `continuous`, and silences would count again. In the stands of section 4 that is the
+   difference between a mode error of 1.0 km with 18 of 40 regions closed (continuous) and
+   2.4 km with none closed (detections only). This is the largest gain available for this
+   system and it needs no burst detector. It is stage **B5** in section 7. Its limits: the
+   frequencies must be declared by the owner (the detector still looks at everything; only the
+   attribution changes); a capture measures about ±0.8 MHz around its centre (and Locate's band
+   profile is ±250 kHz around the target today), while a site's frequencies can be spread wider
+   than that; and the repeaters may differ by a few dB in power
+   and combiner loss, which `geo calibrate` has to show is tolerable or the solver has to carry
+   as a per-frequency offset.
+
+3. **A beacon's level reads low, by an amount that depends on its length.** Measured as in
+   section 3.2 (20 trials per cell, a solid burst every 1.92 s; a beacon sent on one slot only
+   would read a further 3 dB low):
+
+   | one beacon lasts | heard, on-level 20 dB (drive bin / hold) | level error | heard, on-level 10 dB | level error | gated prototype: heard, error |
+   |---|---:|---:|---:|---:|---:|
+   | 60 ms | 100 / 100 % | −9.3 dB | 35 / 90 % | −7.7 dB | 100 %, ±0.6 dB |
+   | 120 ms | 100 / 100 % | −7.6 dB | 95 / 100 % | −6.7 dB | 100 %, ±0.3 dB |
+   | 240 ms | 100 / 100 % | −5.1 dB | 100 / 100 % | −4.5 dB | 100 %, ±0.2 dB |
+   | 480 ms | 100 / 100 % | −2.2 to −3.2 dB | 100 / 100 % | −1.9 to −2.5 dB | 100 %, ±0.2 dB |
+
+   So beacons are heard, in a drive bin as well as in a hold, unless they are both short and
+   weak. But a place that caught a call reads the true level and a place that caught only
+   beacons reads 2–9 dB under it, and the two are mixed in one campaign. A scatter of that size
+   is larger than the shadowing the solver assumes. The gated level (**B1**) removes it, and it
+   is therefore wanted for this system after all.
+
+**Order for a Capacity Plus site**, replacing the end of section 1.1: establish the side and the
+beacon pattern from a recording; then **B1** (levels that do not depend on what was caught) and
+**B5** (the site as one emitter). **B3** is the fallback if B5 cannot be used, for instance when
+only one of the site's frequencies is known. B2 is needed only if a beacon turns out to be
+shorter than about 60 ms.
+
+**What would settle the unknowns: one recording.** Five minutes of IQ taken standing still
+within good range of the site, wide enough to hold as many of its frequencies as fit, shows per
+frequency whether the bursts are 30 / 30 trains or solid, how long a beacon lasts, how often it
+comes, and when the rest channel moves. The envelope reduction of section 3.4 is the right
+instrument, but the prototype here runs on synthetic IQ only; pointing it at a recording
+(chunked, through the existing memmap reader) is a small script and the natural first step.
+
+Sources for the table: the TRBOnet knowledge base article "Repeater states"
+(`trbonet.com/kb/repeater-states/`), the cwh050 wiki pages "Capacity Plus" and "Adaptive Rest
+Channel Rotation" (`cwh050.mywikis.wiki`), the RadioReference wiki page "MOTOTRBO", and a
+RadioReference forum thread on MOTOTRBO beacons seen only as a search summary. Motorola's System
+Planner has the beacon settings (section "Setting Beacon Duration and Beacon Interval") and was
+not read.
+
+None of this involves decoding: the Capacity Plus signalling is not read, and nothing here
+identifies a radio or a talkgroup. Whether what is heard *is* DMR at all could be confirmed by
+the existing decode stage on such a recording; this study did not do so.
 
 ## 2. What a burst meets on the way to the solver
 
@@ -447,6 +542,7 @@ table or command) and each has to show its effect with `scripts/measure_burst_de
 | **B2** channel envelope | for the Locate target only: the power envelope of its channel over every sample, giving on-time, burst length and period per window | bursts down to ~2 ms; the burst pattern itself becomes a measurement | medium: a new pass over the IQ on the Pi (0.009 s/s here, untimed there); needs a proper filter |
 | **B3** absences that count in proportion | an optional per-measurement probability that the emitter transmitted during the dwell (`q`, default 1 = today's continuous behaviour; `intermittent` without it = today's ignored). Set from the dwell and the pattern B1/B2 observed | with stands long enough for q ≥ 0.8: mode error about halved and regions that close again (section 4.4, finding 5). Little below q = 0.5 | medium: touches the solver's likelihood, so `geo calibrate` decides. A q wrong by 0.3 either way kept coverage at 88–97 % here |
 | **B4** the page | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
+| **B5** an emitter on several frequencies | an optional list of further frequencies for one declared emitter (a trunked site's repeaters); a measurement is "heard" when any of them is, at the strongest gated level. One frequency = today's behaviour | a site that hops between its repeaters is heard on every pass instead of once in minutes, so it can be declared `continuous` and its regions close (section 1.2) | medium: attribution and the level model change, so `geo calibrate` decides; frequencies wider apart than one capture are out of reach |
 
 In general B1 is the first step: it is small, it is where the measured loss is largest for
 bursts of 60 ms and more, and B3's `q` needs the on-fraction it produces. For sparse 30 ms
@@ -454,6 +550,9 @@ bursts B2 would come first, because it does what B1 does and also sees a single 
 which B1 does only most of the time and at a level that can read far too low. For the owner's
 transmitter as it turned out to be (section 1.1: a fast train every few minutes) neither is
 needed to detect it, and **B3 is the step that changes the result**.
+
+Once the system was named as Capacity Plus (section 1.2) the order became: the side and the
+beacon pattern from a recording, then B1 and B5, with B3 as the fallback.
 
 ## 8. What this study did not cover
 
@@ -483,6 +582,9 @@ needed to detect it, and **B3 is the step that changes the result**.
         --trains 0.03/0.06,0.03/0.12,0.03/0.25,0.03/0.5,0.03/1,0.03/5
     python scripts/measure_burst_detection.py --experiment envelope --levels 3,6,10,20 \
         --envelope-bursts-ms 30 --trials 100 --seed 7
+    # section 1.2 (beacons), once with --levels 10 and once with --levels 20 (default seed):
+    python scripts/measure_burst_detection.py --experiment dwell --levels 20 --trials 20 \
+        --trains 0.06/1.92,0.12/1.92,0.24/1.92,0.48/1.92
     python scripts/calibrate_burst_emitter.py --scenario closed30
     python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20    # the page, on a bursty target
 
