@@ -51,11 +51,20 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid 
   pointer-events: none;
 }
 .hud > div { background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; min-width: 0; box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
-.hud .v { font-weight: 700; font-size: 22px; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hud .v { font-weight: 700; font-size: clamp(17px, 5.4vw, 22px); line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hud .l { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hud .heard .v { color: var(--ok); }
 .hud .silent .v { color: var(--off); }
 .hud .lost .v { color: var(--bad); }
+/* The Pi is out of reach: these numbers are the last it said, not now. */
+.hud.stale > div { opacity: .45; }
+.mapbtn {
+  position: absolute; z-index: 500; bottom: 44px; inset-inline-start: 10px; min-height: 44px;
+  display: inline-flex; align-items: center; gap: 6px; padding: 0 14px 0 12px;
+  background: var(--sheet); color: var(--accent); border: 2px solid var(--accent); border-radius: 999px;
+  font-weight: 700; font-size: 15px; box-shadow: 0 2px 8px rgb(0 0 0 / .18);
+}
+.mapbtn svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; }
 .mapnote {
   position: absolute; z-index: 500; bottom: 10px; inset-inline-end: 10px; font-size: 13px;
   background: var(--sheet); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px;
@@ -104,6 +113,7 @@ h2 { font-weight: 700; font-size: 18px; margin: 0; }
 
 .primary { border: 0; border-radius: var(--radius); background: var(--accent); color: var(--accent-fg); font-weight: 700; font-size: 21px; min-height: 58px; width: 100%; }
 .secondary { border: 1px solid var(--line); background: transparent; border-radius: var(--radius); min-height: 54px; font-weight: 700; font-size: 17px; padding-inline: 14px; width: 100%; }
+a.linkbtn { display: grid; place-items: center; color: var(--accent); text-decoration: none; text-align: center; }
 .danger { border: 0; background: var(--bad); color: #fff; border-radius: var(--radius); min-height: 54px; font-weight: 700; font-size: 18px; width: 100%; }
 .drivebtns { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .drivebtns .danger { grid-column: 1 / -1; }

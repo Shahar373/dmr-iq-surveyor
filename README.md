@@ -31,6 +31,8 @@ The project is designed for a Raspberry Pi and SDRplay workflow. Wideband IQ fil
 - [`docs/phase6a-survey.md`](docs/phase6a-survey.md)
 - [`docs/phase7-geolocation-design.md`](docs/phase7-geolocation-design.md)
 - [`docs/phase8-fixed-emitter-geolocation.md`](docs/phase8-fixed-emitter-geolocation.md)
+- [`docs/phase8-field-app-locate.md`](docs/phase8-field-app-locate.md)
+- [`docs/phase8-burst-emitter-feasibility.md`](docs/phase8-burst-emitter-feasibility.md)
 - [`docs/projects-and-campaigns.md`](docs/projects-and-campaigns.md)
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 - [`docs/PHASE7-FIELD-GEOLOCATION.md`](docs/PHASE7-FIELD-GEOLOCATION.md)

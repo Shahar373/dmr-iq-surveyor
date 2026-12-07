@@ -1,0 +1,430 @@
+# Phase 8: locating a transmitter that sends in bursts (feasibility)
+
+Status: **feasibility study, 2026-12-07, owner's request. Nothing in the package changed.**
+Everything here is measured on synthetic signals and simulated campaigns. No recording of a real
+bursty transmitter has been analysed, so every number below is what the existing code does to a
+keyed carrier in white noise, not what a field campaign will show. Section 8 lists what that leaves
+out.
+
+It sits beside [`phase8-fixed-emitter-geolocation.md`](phase8-fixed-emitter-geolocation.md), whose
+section 3.3 already says that the `absence_not_evidence` rule for intermittent emitters is to be
+revisited "with occupancy-aware dwell". This is the measurement that revisit needs.
+
+## 1. The question, and the short answer
+
+*Can the Phase 8 chain (live drive → levels → `geo emitter solve`) locate a fixed transmitter that
+is on the air in bursts instead of continuously?*
+
+It depends on two numbers of the transmitter: how long a burst is, and how long the silence
+between bursts is.
+
+| the transmitter | today, unchanged | what is missing |
+|---|---|---|
+| keyed fast and regularly while it is "on" (TDMA-like: 30 ms on / 30 ms off) | **works as a continuous carrier.** Detected in every window; the level reads a constant 3 dB low, which the unknown transmit power absorbs. Can be declared `continuous` | nothing |
+| bursts of a second or more (push-to-talk, long telemetry frames) | **works when declared `intermittent` and measured standing.** A burst that fills a window is measured as accurately as a carrier. The cost is waiting for it, and a region that no longer closes, because silent places stop counting (section 4.4) | absences that count again once the stand is long enough (stage B3) |
+| bursts of 60 ms – 1 s | **detected, but measured low** by up to 10 dB, by an amount that depends on how the burst fell in the window. Range shrinks accordingly; weak bursts under ~150 ms are often missed | a level taken only while the transmitter is on (stage B1). Prototype: within ±0.5 dB |
+| bursts under ~60 ms, alone (not a fast train) | **not detected, at any signal strength.** The drive looks at 20 % of each second, and its detector needs the channel to stand out in more than one of 24 looks | a power envelope of the target's channel over every sample (stage B2). Prototype: 2 ms bursts, at 1 % of a core on a desktop CPU |
+| any of the above, minutes apart | feasible in principle, slow in practice: each place needs a stand of about the gap between bursts | patience, or a second receiver left in place |
+
+So: **feasible for bursts of about a second and longer with the app as it is** (the usability pass
+of the same date put *intermittent* and a 1/3/5-minute hold on the main screens for this), and
+**feasible for shorter bursts after two additive measurement changes** whose prototypes are
+measured below. The estimator itself needs no change to give honest regions: where only
+detections were used and the levels were not diluted, the 90 % region held the transmitter in
+85–98 % of simulated campaigns. What bursts cost is region size and time, not honesty — with two
+exceptions found here (section 4.4): a bursty emitter declared `continuous` and driven past, and
+levels of sub-second bursts diluted by several dB.
+
+## 2. What a burst meets on the way to the solver
+
+Nothing below is new; it is the existing chain, read with a burst in mind.
+
+1. **A window is one second, and looks at a fifth of it.** `LiveSession` takes 24 FFT frames per
+   window, spread evenly (`spread_frame_starts`). At the Locate tuning (2 MS/s, 16384-point FFT) a
+   frame is 8.2 ms and frames are 41.5 ms apart: 20 % of the time is seen.
+2. **The level is a mean; detection also asks a percentile.** `accumulate_segment_spectrum` keeps
+   the mean power per bin over the frames (`average_db`, where `excess_snr_db` comes from) and the
+   95th percentile across them (`percentile_db`, which the detector's shape checks use). With 24
+   frames the 95th percentile is between the two strongest, so a burst seen by one frame is
+   invisible to it.
+3. **A drive bin is 150 m and 3–10 windows; its level is the median over the windows that heard
+   the target** (`merge_recordings`). A *hold* is the same thing standing still, for 10–300 s.
+4. **Not hearing an `intermittent` emitter is recorded and not used** (`absence_not_evidence`).
+5. **Gain calibration** steps the receiver through a ladder of gains, half a second each, and
+   prefers to judge by the target's SNR (`target_snr_plateau`). A bursty target is on for some
+   steps and off for others, so the rule either sees no clear target and falls back to
+   `noise_floor_knee` (what happened in the simulated drive: 4 s on in every 20 s), or compares
+   steps that differ only by whether the transmitter was keyed. Neither gives a harmful gain — the
+   knee depends on noise alone, and the plateau only ever picks among settings that did hear the
+   target well — but the plateau is no longer measuring what it thinks it is. For an intermittent
+   target the noise-floor rule is the right one to expect, and the page now says so.
+
+A burst therefore does four separate things: it may not be **detected** in the window it falls
+in; if it is, its **level** is diluted by the part of the window it did not fill; the receiver
+has to **be there** when it happens; and a place where nothing was heard **stops meaning
+anything**. Sections 3 and 4 measure them in that order.
+
+## 3. Detection and level (`scripts/measure_burst_detection.py`)
+
+The script synthesises a keyed carrier (flat-topped, 8 kHz wide, random phase) in white noise at
+the Locate tuning, takes the same 24 frames a drive window takes, and runs them through the
+unchanged `accumulate_segment_spectrum` and `observations_from_segments` under the band profile
+the field app generates for a target. "On-level" is the level the chain would report for the same
+transmitter if it never stopped; errors are against it. A carrier that never stops reads +1.3 to
++1.5 dB in this bench (the last row of each block), a constant that the solver's unknown transmit
+power absorbs.
+
+### 3.1 One burst in a one-second window
+
+40 trials per cell. "Gated" is the prototype of section 3.3.
+
+| on-level | burst | detected (today) | level error, median [p10, p90] | detected (gated) | gated error |
+|---:|---:|---:|---|---:|---:|
+| 10 dB | 8 / 15 / 30 ms | 0 / 0 / 0 % | – | 28 / 42 / 70 % | −2.1 / −0.5 / 0.0 |
+| 10 dB | 60 ms | 7 % | −7.7 | 100 % | −0.1 |
+| 10 dB | 100 ms | 25 % | −6.7 [−7.6, −6.0] | 100 % | +0.1 |
+| 10 dB | 150 ms | 62 % | −5.6 [−6.6, −5.3] | 100 % | 0.0 |
+| 10 dB | 250 ms | 100 % | −3.9 | 100 % | +0.2 |
+| 10 dB | 500 ms | 100 % | −1.3 | 100 % | 0.0 |
+| 10 dB | continuous | 100 % | +1.5 | 100 % | 0.0 |
+| 20 dB | 8 / 15 / 30 ms | 0 / 3 / 0 % | – | 23 / 40 / 80 % | −1.7 / 0.0 / −0.2 |
+| 20 dB | 60 ms | 55 % | −9.0 [−9.9, −8.7] | 100 % | −0.1 |
+| 20 dB | 100 ms | 100 % | −8.2 [−9.6, −7.2] | 100 % | −0.2 |
+| 20 dB | 150 ms | 100 % | −6.8 | 100 % | +0.1 |
+| 20 dB | 250 ms | 100 % | −4.3 | 100 % | +0.1 |
+| 20 dB | 500 ms | 100 % | −1.5 | 100 % | +0.1 |
+| 20 dB | continuous | 100 % | +1.3 | 100 % | 0.0 |
+| 30 dB | 8 / 15 / 30 ms | 0 / 0 / 5 % | – | 35 / 53 / 82 % | −1.1 / −1.4 / −0.1 |
+| 30 dB | 60 ms | 70 % | −9.3 [−12.1, −8.9] | 100 % | +0.1 |
+| 30 dB | 100 ms | 100 % | −8.8 | 100 % | +0.1 |
+| 30 dB | 150 ms | 100 % | −6.5 | 100 % | 0.0 |
+| 30 dB | 250 ms | 100 % | −4.5 | 100 % | 0.0 |
+| 30 dB | 500 ms | 100 % | −1.5 | 100 % | 0.0 |
+| 30 dB | continuous | 100 % | +1.3 | 100 % | 0.0 |
+
+Two things to read from it:
+
+- **The level is diluted by exactly the share of the window the burst filled.** Against the
+  continuous reading, 500 ms reads 2.9 dB lower, 250 ms 5.8 dB, 150 ms 8.2 dB, 100 ms about
+  10 dB: `10·log10(burst / window)`. A level 10 dB low is a transmitter that appears 1.9 times
+  farther away at a path-loss exponent of 3.5, and it is detected to about half the range.
+- **Under about 60 ms nothing is detected, and signal strength does not help**: 30 dB bursts of
+  30 ms are found in 5 % of windows. This is item 2 of section 2, not sensitivity.
+
+### 3.2 A drive bin and a hold on a burst train
+
+On-level 20 dB, 30 trials per row, random phase of the train against the dwell. "In dwell" is the
+chance that any part of a burst falls in the dwell, by arithmetic; "heard" is what the chain
+detected. The gated prototype's error was within ±0.1 dB (median) in every row and is not
+repeated.
+
+| burst / period | duty | drive bin, 10 s: in dwell → heard | level error [p10, p90] | hold, 60 s: in dwell → heard | level error [p10, p90] |
+|---|---:|---|---|---|---|
+| 30 ms / 60 ms | 50 % | 100 → 100 % | −1.6 [−1.7, −1.4] | 100 → 100 % | −1.5 [−1.8, −1.3] |
+| 100 ms / 1 s | 10 % | 100 → 100 % | −7.8 [−9.1, −7.3] | 100 → 100 % | −9.0 [−9.1, −7.4] |
+| 100 ms / 10 s | 1 % | 100 → 100 % | −8.7 [−9.1, −7.5] | 100 → 100 % | −9.0 [−9.2, −7.5] |
+| 0.5 s / 5 s | 10 % | 100 → 100 % | −1.9 [−4.9, −1.5] | 100 → 100 % | −3.0 [−4.9, −1.5] |
+| 0.5 s / 30 s | 1.7 % | 35 → 30 % | −3.4 [−5.6, −1.3] | 100 → 100 % | −1.8 [−4.7, −1.4] |
+| 1 s / 10 s | 10 % | 100 → 100 % | −1.9 [−3.3, −1.6] | 100 → 100 % | −1.8 [−3.2, −1.1] |
+| 3 s / 30 s | 10 % | 43 → 23 % | +0.1 [−2.6, +0.4] | 100 → 100 % | +0.9 [+0.3, +1.2] |
+| 3 s / 120 s | 2.5 % | 11 → 10 % | +1.3 [+0.6, +1.4] | 53 → 67 % | +0.7 [+0.1, +1.2] |
+| 10 s / 60 s | 17 % | 33 → 30 % | +1.3 [−2.3, +1.4] | 100 → 100 % | +1.3 [+1.3, +1.4] |
+
+- **Duty cycle is not the number that matters.** The first two rows of 10 % duty differ by 6 dB
+  in level error, and 100 ms / 10 s (1 %) is heard as reliably as 30 ms / 60 ms (50 %). What
+  matters is the burst length against the window (level) and the period against the dwell
+  (being there).
+- **The bin's median over the windows that heard it is the right reduction**: silent windows do
+  not pull the level down. What is left is the dilution inside each window, which for a given
+  transmitter is a roughly constant offset (absorbed like transmit power) with a spread of 1–2 dB
+  — small beside 6 dB of shadowing.
+- **A drive bin hears a burst only if one happens in its ten seconds.** With bursts 30 s apart
+  that is a third of the bins; a 60 s hold hears all of them. 30 trials put about ±9 points on
+  each percentage.
+- This was run at one on-level. At 10 dB the 100 ms rows would be heard in a quarter of the
+  windows that contain a burst (section 3.1), not all of them.
+
+### 3.3 Prototype: a level taken while the transmitter is on ("gated")
+
+Computed in the script and nowhere in the package. For each of the same 24 frames: the power of
+the target's channel over the same frame's noise 30–90 kHz away. A frame is "on" when that ratio
+passes 2 dB; the window's level is the median over the on-frames within 3 dB of the strongest. No
+new samples are read, so the cost is one more reduction of spectra the drive already computes.
+
+Result, in the tables above: **the level is right to within ±0.5 dB for every burst of 60 ms or
+more, and every such burst is detected**, where today's chain misses up to 93 % of them at 10 dB.
+Under 60 ms it detects 25–80 %, limited by the 20 % of time the frames cover, not by the gate.
+
+### 3.4 Prototype: the channel's power over every sample ("envelope")
+
+The Locate page knows the one frequency it is looking for, which makes a much cheaper and more
+complete measurement possible than a wideband spectrum: mix the target to zero, sum blocks of 160
+samples (a 12.5 kHz channel at 80 µs), average twelve of them into bins of about 1 ms, and do the
+same 60 kHz away for the noise. A burst is two or more bins in a row 4 dB over the noise.
+`--experiment envelope`, one burst somewhere in a second, 40 trials:
+
+| on-level | 1 ms | 2 ms | 5 ms | 8 ms | 15 ms | 30 ms | 100 ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6 dB: detected | 15 % | 88 % | 100 % | 100 % | 100 % | 100 % | 100 % |
+| 6 dB: level error | −2.1 | +0.8 | 0.0 | +0.3 | +0.1 | +0.2 | +0.2 |
+| 10 dB: detected | 45 % | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % |
+| 10 dB: level error | −1.6 | +0.2 | +0.3 | +0.1 | +0.1 | +0.1 | +0.1 |
+| 20 dB: detected | 98 % | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % |
+| 20 dB: level error | −0.5 | +0.9 | +0.9 | +0.8 | +0.9 | +0.8 | +0.8 |
+
+No false alarm in 40 noise-only seconds. Cost: **0.009 s of one core per second of IQ** in this
+(x86) container, both channels together, reading every one of the 2,000,000 samples. A Raspberry
+Pi has not been timed; an order of magnitude slower would still be a tenth of a core.
+
+The +0.8 dB at 20 dB is the prototype's filter, not the idea: summing 160 samples is a filter
+with high sidelobes, and a strong *continuous* carrier leaks into the noise channel that the
+reference reading is divided by. A real implementation needs a proper channel filter; the point
+here is that bursts down to 2 ms are within reach, and cheaply.
+
+## 4. What it costs the region (`scripts/calibrate_burst_emitter.py`)
+
+The script takes the simulated campaigns of `geo calibrate` (`geo.calibration`, unchanged), makes
+of each what a bursty emitter would have left, and gives it to the unchanged `solve_site`:
+
+- **intercept** — a stop in range hears the emitter only with this probability;
+- **absence** — a stop that heard nothing is `ignored` (today's rule for `intermittent`),
+  `admitted` (a non-detection, as for a continuous carrier), or `soft` (a prototype: a
+  non-detection whose likelihood is `(1 − q) + q·Φ(...)` — "silent with probability 1 − q,
+  otherwise too weak" — patched into the solver's censored term for the run only);
+- **dilution** — levels read low by a random amount.
+
+40 campaigns per row, the same campaigns in every row of a scenario, on the grid the Phase 8
+tables use. Shadowing 6 dB; the drive scenarios have it correlated over 500 m and solved with the
+500 m model.
+
+### 4.1 How to read the tables
+
+- **heard / silent** — stops per campaign that the solver was given as detections and as
+  non-detections.
+- **solved** — campaigns that produced a region at all; the rest ended `insufficient_evidence`.
+- **90 % coverage** — how often the true position was inside the 90 % region. This is the honesty
+  check of `geo calibrate`, with its verdict when it is not `consistent`.
+- **mode error** — distance from the most probable cell to the transmitter. It is the number that
+  can be compared between rows.
+- **90 % area** and **closed** — the region's size, and how many campaigns ended `ok` rather than
+  `unbounded_region`. **An area can only be compared between rows when the regions close.** A
+  region that reaches the edge of the analysed grid is cut off by it, and the grid follows the
+  stops the solver was given: drop the silent stops and the grid shrinks with them. So for the
+  rows with no closed region the area is a lower bound that says more about the grid than about
+  the treatment. `closed30` was added for this reason: its stops lie well inside and well outside
+  the range, so a continuous carrier's region closes in almost half the campaigns.
+
+### 4.2 Stationary stands
+
+**`closed30`** — 30 stands scattered out to 10 km, 30 dB at 1 km, about nine in range:
+
+| treatment | heard / silent stops | solved | 90 % coverage | mode error, median (p90) | 90 % area, median | closed |
+|---|---:|---:|---|---:|---:|---:|
+| continuous carrier (reference) | 8.6 / 21.4 | 40 / 40 | 92 % | 1.0 km (2.5) | 111 km² | 18 |
+| detections only, every stand in range heard it | 8.6 / 0.0 | 40 / 40 | 90 % | 2.4 km (13.0) | 313 km² | 0 |
+| detections only, 60 % of stands heard it | 5.2 / 0.0 | 34 / 40 | 88 % | 3.1 km (12.7) | 386 km² | 0 |
+| detections only, 30 % of stands heard it | 2.7 / 0.0 | 21 / 40 | 95 % | 3.9 km (11.4) | 409 km² | 0 |
+| absences admitted, 95 % heard | 8.2 / 21.8 | 40 / 40 | 92 % | 1.0 km (2.5) | 111 km² | 18 |
+| absences admitted, 80 % heard | 6.9 / 23.1 | 40 / 40 | 98 % | 1.3 km (2.6) | 302 km² | 15 |
+| absences admitted, 50 % heard | 4.2 / 25.8 | 36 / 40 | 89 % | 2.0 km (6.6) | 544 km² | 2 |
+| soft absences, q = 0.95 | 8.2 / 21.8 | 40 / 40 | 95 % | 1.0 km (2.7) | 161 km² | 16 |
+| soft absences, q = 0.8 | 6.9 / 23.1 | 40 / 40 | 100 % | 1.2 km (2.9) | 371 km² | 9 |
+| soft absences, q = 0.5 | 4.2 / 25.8 | 36 / 40 | 97 % | 1.5 km (6.7) | 734 km² | 2 |
+| soft absences, q = 0.3 | 2.7 / 27.3 | 27 / 40 | 96 % | 1.8 km (7.9) | 861 km² | 0 |
+| soft, true 0.5 but told 0.8 | 4.2 / 25.8 | 36 / 40 | 92 % | 2.0 km (6.4) | 589 km² | 2 |
+| soft, true 0.5 but told 0.3 | 4.2 / 25.8 | 36 / 40 | 94 % | 1.6 km (5.1) | 856 km² | 0 |
+| detections only, levels −6 ± 3 dB | 3.7 / 0.0 | 26 / 40 | **73 %** overconfident | 7.8 km (12.9) | 359 km² | 0 |
+
+**`random16`** — 16 stands scattered out to 5.6 km, 30 dB at 1 km:
+
+| treatment | heard / silent stops | solved | 90 % coverage | mode error, median (p90) | 90 % area, median | closed |
+|---|---:|---:|---|---:|---:|---:|
+| continuous carrier (reference) | 10.7 / 5.3 | 40 / 40 | 98 % | 0.7 km (1.7) | 239 km² | 5 |
+| detections only, every stand in range heard it | 10.7 / 0.0 | 40 / 40 | 95 % | 0.9 km (3.1) | 293 km² | 3 |
+| detections only, 60 % of stands heard it | 6.4 / 0.0 | 40 / 40 | 92 % | 1.1 km (9.5) | 323 km² | 2 |
+| detections only, 30 % of stands heard it | 3.4 / 0.0 | 25 / 40 | 88 % | 1.7 km (5.8) | 336 km² | 0 |
+| absences admitted, 95 % heard | 10.2 / 5.8 | 40 / 40 | 100 % | 0.7 km (1.9) | 251 km² | 4 |
+| absences admitted, 80 % heard | 8.8 / 7.2 | 40 / 40 | 98 % | 0.8 km (3.2) | 304 km² | 3 |
+| absences admitted, 50 % heard | 5.4 / 10.6 | 40 / 40 | **78 %** overconfident | 2.0 km (7.9) | 370 km² | 3 |
+| soft absences, q = 0.8 | 8.8 / 7.2 | 40 / 40 | 98 % | 1.0 km (2.6) | 379 km² | 2 |
+| soft absences, q = 0.5 | 5.4 / 10.6 | 40 / 40 | 92 % | 1.6 km (6.9) | 492 km² | 1 |
+| soft absences, q = 0.3 | 3.4 / 12.6 | 36 / 40 | 86 % | 2.2 km (6.4) | 544 km² | 0 |
+| soft, true 0.5 but told 0.8 | 5.4 / 10.6 | 40 / 40 | 88 % | 1.6 km (5.2) | 406 km² | 3 |
+| soft, true 0.5 but told 0.3 | 5.4 / 10.6 | 40 / 40 | 92 % | 1.5 km (7.3) | 479 km² | 1 |
+| detections only, levels −6 ± 3 dB | 6.2 / 0.0 | 39 / 40 | 82 % | 1.8 km (12.6) | 338 km² | 0 |
+| detections only, 60 % heard, levels −6 ± 3 dB | 3.7 / 0.0 | 32 / 40 | **75 %** overconfident | 3.6 km (10.7) | 342 km² | 0 |
+
+**`ring12`** — 12 stands in a ring at about 4 km, 27 dB at 1 km:
+
+| treatment | heard / silent stops | solved | 90 % coverage | mode error, median (p90) | 90 % area, median | closed |
+|---|---:|---:|---|---:|---:|---:|
+| continuous carrier (reference) | 5.9 / 6.1 | 40 / 40 | 92 % | 1.2 km (9.5) | 271 km² | 0 |
+| detections only, every stand in range heard it | 5.9 / 0.0 | 40 / 40 | 98 % | 1.6 km (10.5) | 321 km² | 0 |
+| detections only, 60 % of stands heard it | 3.6 / 0.0 | 31 / 40 | 97 % | 2.1 km (10.2) | 346 km² | 0 |
+| detections only, 30 % of stands heard it | 2.0 / 0.0 | 11 / 40 | 91 % | 8.6 km (11.7) | 350 km² | 0 |
+| absences admitted, 95 % heard | 5.7 / 6.3 | 40 / 40 | 95 % | 1.2 km (11.1) | 261 km² | 1 |
+| absences admitted, 80 % heard | 5.1 / 6.9 | 40 / 40 | 90 % | 1.4 km (11.1) | 247 km² | 1 |
+| absences admitted, 50 % heard | 3.1 / 8.9 | 33 / 40 | 82 % | 2.0 km (5.1) | 287 km² | 0 |
+| soft absences, q = 0.8 | 5.1 / 6.9 | 40 / 40 | 95 % | 1.3 km (9.7) | 291 km² | 0 |
+| soft absences, q = 0.5 | 3.1 / 8.9 | 33 / 40 | 94 % | 1.7 km (4.5) | 441 km² | 0 |
+| soft absences, q = 0.3 | 2.0 / 9.9 | 28 / 40 | 100 % | 2.4 km (5.6) | 515 km² | 0 |
+| soft, true 0.5 but told 0.8 | 3.1 / 8.9 | 33 / 40 | 88 % | 2.0 km (3.9) | 338 km² | 0 |
+| soft, true 0.5 but told 0.3 | 3.1 / 8.9 | 33 / 40 | 97 % | 1.8 km (9.4) | 483 km² | 0 |
+| detections only, levels −6 ± 3 dB | 2.6 / 0.0 | 20 / 40 | 90 % | 3.9 km (13.9) | 341 km² | 0 |
+| detections only, 60 % heard, levels −6 ± 3 dB | 1.7 / 0.0 | 9 / 40 | 89 % (too few) | 3.1 km (9.6) | 349 km² | 0 |
+
+### 4.3 Drives
+
+**`drive40`** — 40 bins at 150 m, a third of a loop at 3 km from the scenario's centre;
+**`loop60`** — 60 bins at 300 m, almost the whole loop. Both at 27 dB at 1 km. A drive at one
+distance does not close the region for a continuous carrier either (Phase 8, section 4.4), and
+the mode error is several kilometres whatever is done with the absences, so these two mostly show
+that no treatment here makes a drive *worse*. `drive40` first, then `loop60`:
+
+| treatment | heard / silent stops | solved | 90 % coverage | mode error, median (p90) | 90 % area, median | closed |
+|---|---:|---:|---|---:|---:|---:|
+| continuous carrier (reference) | 28.0 / 12.0 | 40 / 40 | 95 % | 3.7 km (9.2) | 288 km² | 0 |
+| detections only, every stand in range heard it | 28.0 / 0.0 | 40 / 40 | 92 % | 4.1 km (10.0) | 292 km² | 0 |
+| detections only, 60 % of stands heard it | 17.2 / 0.0 | 40 / 40 | 92 % | 4.1 km (11.8) | 294 km² | 0 |
+| detections only, 30 % of stands heard it | 9.2 / 0.0 | 37 / 40 | 95 % | 3.4 km (9.2) | 297 km² | 0 |
+| absences admitted, 80 % heard | 22.6 / 17.4 | 40 / 40 | 98 % | 4.3 km (8.6) | 321 km² | 0 |
+| absences admitted, 50 % heard | 14.5 / 25.5 | 40 / 40 | 98 % | 3.3 km (8.0) | 339 km² | 0 |
+| soft absences, q = 0.5 | 14.5 / 25.5 | 40 / 40 | 98 % | 3.7 km (9.0) | 355 km² | 0 |
+| soft absences, q = 0.3 | 9.2 / 30.9 | 40 / 40 | 98 % | 3.5 km (8.2) | 368 km² | 0 |
+| detections only, levels −6 ± 3 dB | 15.2 / 0.0 | 37 / 40 | 97 % | 4.6 km (11.0) | 302 km² | 0 |
+
+| treatment | heard / silent stops | solved | 90 % coverage | mode error, median (p90) | 90 % area, median | closed |
+|---|---:|---:|---|---:|---:|---:|
+| continuous carrier (reference) | 44.1 / 15.9 | 40 / 40 | 98 % | 4.7 km (10.5) | 143 km² | 0 |
+| detections only, every stand in range heard it | 44.1 / 0.0 | 40 / 40 | 98 % | 3.2 km (9.2) | 134 km² | 0 |
+| detections only, 60 % of stands heard it | 26.3 / 0.0 | 40 / 40 | 85 % | 2.6 km (11.0) | 154 km² | 0 |
+| detections only, 30 % of stands heard it | 13.9 / 0.0 | 40 / 40 | 90 % | 6.4 km (11.1) | 216 km² | 0 |
+| absences admitted, 80 % heard | 35.4 / 24.6 | 40 / 40 | 100 % | 4.9 km (13.3) | 239 km² | 0 |
+| absences admitted, 50 % heard | 22.1 / 37.9 | 40 / 40 | 98 % | 6.3 km (12.2) | 321 km² | 0 |
+| soft absences, q = 0.5 | 22.1 / 37.9 | 40 / 40 | 100 % | 6.3 km (12.7) | 334 km² | 0 |
+| soft absences, q = 0.3 | 13.9 / 46.0 | 40 / 40 | 100 % | 6.2 km (11.7) | 400 km² | 0 |
+| detections only, levels −6 ± 3 dB | 24.9 / 0.0 | 40 / 40 | 88 % | 1.0 km (8.5) | 276 km² | 0 |
+
+### 4.4 Findings
+
+1. **Detections alone give an honest region.** In the fifteen "detections only" rows with
+   undiluted levels the 90 % region held the transmitter in 85–98 % of campaigns, and none was
+   judged overconfident. Today's rule for `intermittent` emitters is safe.
+2. **What it gives up is the closing of the region.** In `closed30` the most probable cell moves
+   from 1.0 km to 2.4 km from the transmitter and no campaign of forty closes, against eighteen
+   for the continuous carrier — with exactly the same detections. Places where a transmitter is
+   *not* heard are what bounds it on the far side.
+3. **Missed bursts cost campaigns before they cost accuracy.** With 30 % of the stands in range
+   hearing it, a third to three quarters of the stationary campaigns had too few detections to
+   solve at all (`insufficient_evidence`), and in the rest the most probable cell was two to
+   seven times farther off than for the reference. This is the cost of driving past instead of
+   standing (section 3.2).
+4. **Admitting absences as they are is right only when nearly every stand in range hears the
+   emitter.** At 95 % the rows are indistinguishable from the continuous carrier. At 80 % they
+   are still honest. At 50 % `random16` drops to 78 % coverage and is judged overconfident, and
+   `ring12` to 82 %. A bursty emitter declared `continuous` and driven past is how one gets a
+   region that excludes the transmitter.
+5. **Absences weighed by the chance the emitter was on ("soft") recover most of what finding 2
+   lost, when that chance is high.** In `closed30` with q = 0.95: 1.0 km and sixteen closed
+   regions, against 2.4 km and none for detections only. With q = 0.8: 1.2 km and nine. With
+   q = 0.5 the mode still improves (1.5 km against about 3 km for detections only at a similar
+   hearing rate) but only two regions close, and with q = 0.3 none does. Coverage stayed at
+   86–100 % in every soft row, including when the solver was told a q of 0.8 or 0.3 for a true
+   0.5 (88–97 %). In `random16` and `ring12`, whose regions do not close anyway, the soft rows
+   are within the noise of detections only, except that fewer campaigns end unsolved. **A stand
+   long enough to be nearly sure of a burst is what makes an absence worth having**; a short one
+   is worth little however it is weighed.
+6. **Diluted levels are the one thing that damaged honesty with detections only.** With levels
+   read 6 dB low and ±3 dB apart, fewer stops clear the threshold (`ring12` solves half its
+   campaigns), and coverage fell to 73 % in `closed30`, and in `random16` to 82 %, or 75 % when
+   40 % of the stands also missed the emitter. The 73 % and the 75 % were judged overconfident.
+   More of the readings then sit
+   just above the detection threshold, where they are selected for being high. The ±3 dB is
+   pessimistic for fixed-length bursts (twice the widest spread of section 3.2) and plausible
+   for speech. It is the case for stage B1.
+
+## 5. How long to stand
+
+For bursts of length `b` every `T` seconds, a stand of `D` seconds contains at least part of one
+with probability `min(1, (D + b) / T)`; for bursts at random with a mean gap `T` it is
+`1 − exp(−D / T)`. This is arithmetic, and section 3.2 agrees with it within its sampling noise.
+
+| gap between bursts | drive bin (10 s) | hold 1 min | hold 3 min | hold 5 min |
+|---|---:|---:|---:|---:|
+| 10 s, regular | 100 % | 100 % | 100 % | 100 % |
+| 30 s, regular | 33 % | 100 % | 100 % | 100 % |
+| 2 min, regular | 8 % | 50 % | 100 % | 100 % |
+| 10 min, regular | 2 % | 10 % | 30 % | 50 % |
+| 2 min on average, irregular | 8 % | 39 % | 78 % | 92 % |
+| 10 min on average, irregular | 2 % | 10 % | 26 % | 39 % |
+
+A campaign needs the emitter *heard* at roughly ten places around it to do as well as the
+"detections only" rows of section 4. Counting only stands within range, with three minutes of
+driving between them: about 40 minutes for a transmitter that sends every half minute (ten stands
+of one minute), about an hour and a quarter for one that sends every two minutes or so (three-minute
+stands, four in five of which hear it), and three to four hours for one that sends every ten
+minutes (five-minute stands, fewer than half of which hear it). Stands out of range cost the same
+and hear nothing, so the real figure is larger by however much of the area is out of range. Much
+past ten minutes a single moving receiver is the wrong tool; a receiver left in place for a day
+at each of a few sites would be the right one, and the solver would not know the difference.
+
+## 6. What can be done today, with no change
+
+1. **Declare the target `intermittent`** on the home screen — unless it is keyed fast and
+   regularly (the first row of section 1), in which case `continuous` is both correct and better.
+2. **Stand, do not drive.** Use the hold, with a length of about the gap between bursts
+   (1 / 3 / 5 minutes on the drive screen). A drive-by hears a burst only by luck, and a diluted
+   one at that.
+3. **Expect less range for sub-second bursts**: the level reads low by `10·log10(burst / 1 s)`,
+   so a 100 ms burst is found to about half the distance of a carrier of the same power.
+4. **Bursts under ~60 ms cannot be worked today.** Do not conclude from a silent drive that the
+   transmitter is not there.
+5. **One transmitter per frequency is still assumed.** A channel on which several stations take
+   turns (a simplex push-to-talk channel) is several emitters, and without decoding the chain
+   cannot tell their bursts apart; its levels would be a mixture and the region meaningless.
+   Nothing in this study relaxes that.
+
+## 7. Proposed stages
+
+Each is additive (new fields with defaults that reproduce today's behaviour, no changed label,
+table or command) and each has to show its effect with `scripts/measure_burst_detection.py` and
+`geo calibrate` before it is accepted, as Phase 8 requires.
+
+| stage | change | expected effect (from the prototypes) | risk |
+|---|---|---|---|
+| **B1** gated level | per window, beside `average_db`: the on-frames' level and the fraction of frames on, from spectra the drive already has. Used as the level of an `intermittent` target | bursts ≥ 60 ms measured within ±0.5 dB instead of 2–10 dB low; weak 60–150 ms bursts detected | low: one more reduction, no new samples |
+| **B2** channel envelope | for the Locate target only: the power envelope of its channel over every sample, giving on-time, burst length and period per window | bursts down to ~2 ms; the burst pattern itself becomes a measurement | medium: a new pass over the IQ on the Pi (0.009 s/s here, untimed there); needs a proper filter |
+| **B3** absences that count in proportion | an optional per-measurement probability that the emitter transmitted during the dwell (`q`, default 1 = today's continuous behaviour; `intermittent` without it = today's ignored). Set from the dwell and the pattern B1/B2 observed | with stands long enough for q ≥ 0.8: mode error about halved and regions that close again (section 4.4, finding 5). Little below q = 0.5 | medium: touches the solver's likelihood, so `geo calibrate` decides. A q wrong by 0.3 either way kept coverage at 88–97 % here |
+| **B4** the page | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
+
+B1 is the first step whatever else is decided: it is small, it is where the measured loss is
+largest, and B3's `q` needs the on-fraction it produces.
+
+## 8. What this study did not cover
+
+- **Real signals.** No fading inside a burst, no ramp-up, no co-channel traffic, no impulsive
+  noise (which a 2 dB or 4 dB gate would have to survive), no receiver AGC. A recording of a known
+  bursty transmitter, taken with `capture`, would settle most of these at a desk.
+- **Burst lengths that vary** from one transmission to the next (speech). The dilution spread
+  would then be larger than the 1–2 dB measured for fixed-length bursts; section 4's diluted rows
+  use twice the widest spread measured, as a stand-in.
+- **A transmitter that moves**, or several on one frequency (section 6, item 5).
+- **Frequency hopping.** One fixed frequency is the premise of Phase 8.
+- **The Raspberry Pi's CPU** for stage B2.
+- **Anything but level.** Time of arrival needs several synchronised receivers; bearings are
+  Stage 5 of the main design and would help a bursty emitter exactly as much as a continuous one,
+  per burst heard.
+
+## 9. Reproducing
+
+    python scripts/measure_burst_detection.py --experiment window
+    python scripts/measure_burst_detection.py --experiment dwell --levels 20 --trials 30 --seed 2 \
+        --trains 0.03/0.06,0.1/1,0.1/10,0.5/5
+    python scripts/measure_burst_detection.py --experiment dwell --levels 20 --trials 30 --seed 3 \
+        --trains 0.5/30,1/10,3/30,3/120,10/60
+    python scripts/measure_burst_detection.py --experiment envelope --levels 6,10,20
+    python scripts/calibrate_burst_emitter.py --scenario closed30
+    python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20    # the page, on a bursty target
+
+The window and envelope tables use the default seed; `calibrate_burst_emitter.py` uses seed 11 and
+40 trials unless told otherwise.

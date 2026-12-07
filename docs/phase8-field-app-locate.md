@@ -351,5 +351,45 @@ update result during the drive → stop → result, in portrait and landscape.
 - **Several targets in one tuning** (later). The table and endpoints take one key per call,
   and the HUD has room for a small list. Nothing in PRs 1–3 assumes one target per process
   beyond the active one.
-- **Intermittent targets** are supported through Advanced only. The HUD's "not heard" for them
-  says "לא שודר / לא נשמע", since absence is not evidence for them.
+- **Intermittent targets** ~~are supported through Advanced only~~ are chosen on the home screen
+  since the usability pass (section 9). The HUD's "not heard" for them says "לא שודר או לא
+  נשמע", since absence is not evidence for them. What a bursty transmitter does to the
+  measurement and to the region is measured in
+  [`phase8-burst-emitter-feasibility.md`](phase8-burst-emitter-feasibility.md).
+
+## 9. Usability pass (2026-12-07, owner's request)
+
+The owner asked for the page to be more convenient to use. The page was walked end to end in a
+phone-sized browser (390 x 844, and landscape) against a simulated receiver, GPS and car
+(`scripts/dev_locate_sim.py`, below), and what got in the way was fixed. Everything is in
+`web/static/locate.{html,js,css}`: no endpoint, table or CLI changed, and the page still only
+composes the existing `/api/...` calls.
+
+| what got in the way | what the page does now |
+|---|---|
+| Menu → target settings → back → back went round in a circle between the two | the menu and the settings are overlays on a stack over the flow screen; each *back* closes one, and so does the phone's Back button (`history.pushState` per overlay) |
+| the HUD's "last measurement" was cut off on a 390 px phone ("נשמע · 15…") | the value is short (`15 dB`, "לא נשמע", "שקט", "ממתין…") and the qualifier moved to the label under it |
+| the map jumped back to the car every two seconds, so the region could not be looked at while driving | dragging the map stops the follow; a "חזרה לרכב" button brings it back |
+| *continuous / intermittent* sat three taps away, though it changes what a silent place means | a two-way switch on the home screen, with one sentence on what each choice does; Advanced keeps it too |
+| a missing receiver or GPS was reported only after Start had been pressed | the reason is written above Start, which waits for it (no receiver; no GPS and no https for the phone's), and it clears by itself |
+| a known target could only be looked at by driving again | Start reads "המשך נסיעה" for it, and "הצג תוצאה" opens its last result without a drive |
+| nothing showed that the phone had lost the Pi | after two failed polls: a notice, a dimmed HUD and one spoken sentence. The drive itself runs on the Pi and is not affected |
+| a region on the map had no age | "אזור מחישוב לפני N דק׳" on the map and on the result |
+| the suggested next stop was a dot on the map | "נווט לנקודת המדידה המוצעת" opens it in the phone's navigation app (`geo:` on Android, a maps URL elsewhere). It is the suggested *measurement point*, never the posterior mode |
+| an intermittent target got the 60 s hold and the continuous target's wording | a hold of 1 / 3 / 5 minutes (3 by default), a note on why stopping matters, "שקט" in the HUD, and calibration and result messages that do not ask for places where it was *not* heard |
+| the hold countdown read "ש׳ 55" | only the digits are left-to-right |
+
+Not done, deliberately: sharing or exporting a result from this page (the classic app exports
+KML/GPX), and a confirmation before *Stop* (a stopped drive is resumed with one tap).
+
+### `scripts/dev_locate_sim.py`
+
+Serves the real field app with the three seams the tests already use replaced by a simulation: a
+receiver whose noise and carrier follow its gain, a USB GNSS, and a car on a loop around a
+transmitter (log-distance path loss, optional shadowing, optional bursts with `--burst-on` /
+`--burst-period`). The car moves only while a drive is running and not holding, so a walk through
+the page behaves like a drive. Nothing in the package knows about it. It is how the table above
+was found and checked, and it is the quickest way to try a change to the page without a Pi:
+
+    python scripts/dev_locate_sim.py --speedup 3
+    python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20   # a bursty target

@@ -23,8 +23,14 @@ const S = {
   active: null,          // the target in force on the Pi (describe_target)
   targets: [],
   screen: "home",
-  previous: "home",
+  under: [],             // the screens under an open overlay (menu, target settings)
   draft: { emission: "continuous", bandwidth: 12500 },
+  emissionChoice: {},    // an emission picked on the home screen for a known target
+  follow: true,          // the map follows the car until the operator moves it
+  holdSeconds: 60,
+  linkFails: 0,
+  linkDown: false,
+  lastResult: null,
   liveJobId: null,
   livePollTimer: null,
   driveWasRunning: false,
@@ -60,11 +66,13 @@ async function api(path, options = {}) {
   try {
     response = await fetch(path, Object.assign({}, options, { headers, signal: controller.signal }));
   } catch (err) {
+    linkFailed();
     if (err && err.name === "AbortError") throw new Error("ה-Pi לא ענה בזמן");
     throw new Error("אין חיבור ל-Pi");
   } finally {
     clearTimeout(timer);
   }
+  linkAnswered();
   const text = await response.text();
   let payload = null;
   try { payload = text ? JSON.parse(text) : null; } catch (_) { payload = { error: text }; }
@@ -77,6 +85,25 @@ async function api(path, options = {}) {
 }
 
 const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body || {}) });
+
+/* The page polls; a drive runs on the Pi whether or not the phone can reach
+ * it. After two requests in a row with no answer the screen says so, and
+ * dims the numbers it can no longer vouch for. One answer clears it. */
+function linkFailed() {
+  S.linkFails += 1;
+  if (S.linkFails < 2 || S.linkDown) return;
+  S.linkDown = true;
+  $("#link").hidden = false;
+  $("#hud").classList.add("stale");
+  if (S.liveJobId) speak("אין חיבור למכשיר. המדידה ממשיכה.", { urgent: true });
+}
+function linkAnswered() {
+  S.linkFails = 0;
+  if (!S.linkDown) return;
+  S.linkDown = false;
+  $("#link").hidden = true;
+  $("#hud").classList.remove("stale");
+}
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function mhz(hz) {
@@ -106,6 +133,17 @@ function banner(message) {
 function compass(deg) {
   const names = ["צפון", "צפון-מזרח", "מזרח", "דרום-מזרח", "דרום", "דרום-מערב", "מערב", "צפון-מערב"];
   return names[Math.round(((deg % 360) + 360) % 360 / 45) % 8];
+}
+
+/* "לפני 6 דק׳": how old something the Pi stamped is, in words. */
+function ageText(iso) {
+  const then = Date.parse(iso || "");
+  if (!isFinite(then)) return "";
+  const minutes = Math.max(0, Math.round((Date.now() - then) / 60000));
+  if (minutes < 1) return "עכשיו";
+  if (minutes < 60) return `לפני ${minutes} דק׳`;
+  if (minutes < 60 * 36) return `לפני ${Math.round(minutes / 60)} שע׳`;
+  return `לפני ${Math.round(minutes / 1440)} ימים`;
 }
 
 function parseMaybeJson(value) {
@@ -164,8 +202,33 @@ document.addEventListener("visibilitychange", () => {
 
 /* --------------------------------------------------------------- screens */
 
+/* Two kinds of screen. The flow (home, calibrate, drive, result) is the work
+ * itself. An overlay (menu, target settings) opens over whatever is on show
+ * and closes back to it, by its own button or by the phone's Back. */
+const OVERLAYS = new Set(["menu", "advanced"]);
+
+function openOverlay(name) {
+  if (S.screen === name) return;
+  S.under.push(S.screen);
+  // An entry of its own, so the phone's Back closes the overlay instead of
+  // leaving the page in the middle of a drive.
+  try { history.pushState({ overlay: name }, ""); } catch (_) { /* still closes by its button */ }
+  show(name);
+}
+
+function closeOverlay() {
+  if (!OVERLAYS.has(S.screen)) return;
+  show(S.under.pop() || "home");
+}
+
+function back() {
+  if (history.state && history.state.overlay) history.back();   // -> popstate -> closeOverlay
+  else closeOverlay();
+}
+window.addEventListener("popstate", closeOverlay);
+
 function show(name) {
-  if (name !== S.screen) S.previous = S.screen;
+  if (!OVERLAYS.has(name)) S.under = [];   // the flow moved on: nothing to go back to
   S.screen = name;
   $$("[data-screen]").forEach((node) => { node.hidden = node.dataset.screen !== name; });
   $("#hud").hidden = name !== "drive";
@@ -176,6 +239,13 @@ function show(name) {
     loadTargets().then(() => { if (S.screen === "advanced") fillAdvanced(); });
   }
   if (name === "menu") fillMenu();
+  if (name === "home") {
+    updateHome();
+    // Run counts and regions move during a drive; the chips and the buttons
+    // that depend on them must not show what was true before it.
+    loadTargets();
+  }
+  $("#follow").hidden = !(name === "drive" && !S.follow);
   // The known position is never on the map outside its own settings screen:
   // the driver must not steer toward it.
   if (name !== "advanced") {
@@ -247,7 +317,20 @@ function initMap() {
     drawTruthMarker();
     stopPicking();
   });
+  // A drag is the operator looking at something else: stop pulling the map
+  // back to the car every two seconds, and offer the way back.
+  map.on("dragstart", () => {
+    if (S.screen !== "drive" || !S.follow) return;
+    S.follow = false;
+    $("#follow").hidden = false;
+  });
   if (S.screen === "advanced") drawTruthMarker();
+}
+
+function followCar() {
+  S.follow = true;
+  $("#follow").hidden = true;
+  if (map && S.lastCar) map.panTo(S.lastCar, { animate: true });
 }
 
 function binColour(target) {
@@ -270,7 +353,8 @@ function drawDrive(payload) {
       fillColor: binColour(target),
       fillOpacity: 0.95,
     }).bindTooltip(
-      target && target.heard ? `נשמע · ${target.level_db} dB` : "לא נשמע",
+      target && target.heard ? `נשמע · ${target.level_db} dB`
+        : (target && target.absence_is_evidence === false ? "לא שודר או לא נשמע" : "לא נשמע"),
       { direction: "top" },
     ).addTo(layers.bins);
   }
@@ -288,7 +372,8 @@ function drawDrive(payload) {
       icon: L.divIcon({ className: "", html: '<div class="here-marker"></div>', iconSize: [18, 18] }),
       interactive: false,
     }).addTo(layers.here);
-    if (S.screen === "drive") map.panTo([last.latitude, last.longitude], { animate: true });
+    S.lastCar = [last.latitude, last.longitude];
+    if (S.screen === "drive" && S.follow) map.panTo(S.lastCar, { animate: true });
   }
 }
 
@@ -399,6 +484,7 @@ function renderStatus() {
   $("#status").innerHTML = pills
     .map(([kind, text]) => `<span class="pill"><span class="dot ${kind}"></span>${text}</span>`)
     .join("");
+  if (S.screen === "home") updateHome();
 }
 
 function renderTargets() {
@@ -421,20 +507,61 @@ function renderTargets() {
     chip.addEventListener("click", () => {
       $("#freq").value = mhz(target.frequency_hz);
       $$(".chip").forEach((node) => node.setAttribute("aria-pressed", String(node === chip)));
-      updateHomeHint();
+      updateHome();
     });
     container.appendChild(chip);
   }
   container.hidden = S.targets.length === 0;
+  updateHome();
 }
 
 function knownTargetFor(frequencyHz) {
   return S.targets.find((target) => Math.abs(target.frequency_hz - frequencyHz) <= 1) || null;
 }
 
-function updateHomeHint() {
+/* Why Start cannot work right now, in one line, or "" when it can. Only what
+ * is certain: a receiver still being checked, or one a job holds, is not a
+ * reason, and the phone's GPS is asked for at Start. */
+function startBlocker() {
+  const state = (S.device || {}).state;
+  if (state && !["available", "busy", "checking"].includes(state)) {
+    return "אין מקלט: בדוק שה-SDR מחובר ל-Pi. הבדיקה חוזרת מעצמה.";
+  }
+  if (!usbFresh() && !phoneFresh() && !window.isSecureContext) {
+    return "אין GPS: ה-USB GPS של ה-Pi בלי קליטה, והטלפון ישתף מיקום רק בחיבור https.";
+  }
+  return "";
+}
+
+/* The emission shown on the home screen: the typed frequency's own, unless
+ * the operator has just picked another for it. */
+function homeEmission() {
   const value = parseFrequency();
   const known = value ? knownTargetFor(value) : null;
+  if (!known) return S.draft.emission;
+  return S.emissionChoice[known.frequency_hz] || known.emission;
+}
+
+function updateHome() {
+  const value = parseFrequency();
+  const known = value ? knownTargetFor(value) : null;
+  const emission = homeEmission();
+  $$("[data-home-emission]").forEach((node) => {
+    node.setAttribute("aria-pressed", String(node.dataset.homeEmission === emission));
+  });
+  $("#home-emission-hint").textContent = emission === "intermittent"
+    ? "משדר לפרקים (bursts). מקום שבו לא נשמע לא נחשב, כי ייתכן שפשוט לא שידר. עצירות למדידה עדיפות על נסיעה רצופה."
+    : "באוויר כל הזמן. מקום שבו לא נשמע נחשב ראיה, וזה חלק חשוב מהתוצאה.";
+  const blocker = startBlocker();
+  $("#home-block").hidden = !blocker;
+  $("#home-block").textContent = blocker;
+  const start = $("#start");
+  if (!S.starting) {
+    start.disabled = Boolean(blocker);
+    start.textContent = known && known.run_count > 0 ? "המשך נסיעה" : "התחל";
+  }
+  // A target that has measurements has a result to look at without driving.
+  $("#home-result").hidden = !(known && known.run_count > 0);
   $("#home-hint").textContent = known
     ? (known.needs_calibration
       ? "יעד קיים שעדיין לא כויל: לפני הנסיעה יש כיול של דקה בעמידה."
@@ -452,6 +579,27 @@ function parseFrequency() {
 
 /* ------------------------------------------------------------ start flow */
 
+/* Make the typed frequency the target in force on the Pi. Settings chosen
+ * before the first Start of a new frequency go with it; an existing target
+ * keeps its own, except an emission just picked on the home screen. */
+async function chooseTarget(frequencyHz) {
+  const payload = { frequency_hz: frequencyHz };
+  const known = knownTargetFor(frequencyHz);
+  if (!known) {
+    payload.emission = S.draft.emission;
+    payload.channel_bandwidth_hz = S.draft.bandwidth;
+    if (S.draft.label) payload.label = S.draft.label;
+    if (S.draft.truth) payload.truth = S.draft.truth;
+  } else if (S.emissionChoice[known.frequency_hz]) {
+    payload.emission = S.emissionChoice[known.frequency_hz];
+  }
+  const answer = await post("/api/locate/target", payload);
+  S.active = answer.active;
+  S.draft = { emission: "continuous", bandwidth: 12500 };
+  S.emissionChoice = {};
+  loadTargets();
+}
+
 async function startLocate() {
   banner("");
   const frequencyHz = parseFrequency();
@@ -460,24 +608,41 @@ async function startLocate() {
     return;
   }
   const button = $("#start");
+  S.starting = true;
   button.disabled = true;
   try {
-    const payload = { frequency_hz: frequencyHz };
-    // Settings chosen in "target settings" before the first Start of a new
-    // frequency go with it; an existing target keeps its own.
-    if (!knownTargetFor(frequencyHz)) {
-      payload.emission = S.draft.emission;
-      payload.channel_bandwidth_hz = S.draft.bandwidth;
-      if (S.draft.label) payload.label = S.draft.label;
-      if (S.draft.truth) payload.truth = S.draft.truth;
-    }
-    const answer = await post("/api/locate/target", payload);
-    S.active = answer.active;
-    S.draft = { emission: "continuous", bandwidth: 12500 };
-    loadTargets();
+    await chooseTarget(frequencyHz);
     holdScreenAwake();
     if (S.active.needs_calibration) await startCalibration();
     else await startDrive();
+  } catch (error) {
+    banner(error.message);
+    show("home");
+  } finally {
+    S.starting = false;
+    updateHome();
+  }
+}
+
+/* The result of a target that already has measurements, without driving. */
+async function viewResult() {
+  banner("");
+  const frequencyHz = parseFrequency();
+  if (!frequencyHz) return;
+  const button = $("#home-result");
+  button.disabled = true;
+  try {
+    const already = S.active && Math.abs(S.active.frequency_hz - frequencyHz) <= 1
+      && !S.emissionChoice[S.active.frequency_hz];
+    if (!already) {
+      await chooseTarget(frequencyHz);
+      showResult(null);
+    }
+    show("result");
+    const answer = await api("/api/locate/result");
+    if (answer.result && !answer.solving) showResult(answer.result);
+    else if (answer.solving) pollResult();
+    else requestSolve();
   } catch (error) {
     banner(error.message);
     show("home");
@@ -541,8 +706,14 @@ async function pollCalibration() {
       await startDrive();
       return;
     }
+    // A bursty target is rarely on for the whole gain sweep, so the noise
+    // floor is the expected way to set its gain, not a second-best one.
+    const bursty = S.active && S.active.emission === "intermittent";
+    const unheard = bursty
+      ? "התדר לא נשמע ברציפות בזמן הכיול, כצפוי ממשדר לסירוגין. ההגבר נקבע לפי רצפת הרעש, וזה מספיק כדי לנסוע."
+      : "התדר לא נשמע כאן, אז ההגבר נקבע לפי רצפת הרעש בלבד. עדיף לכייל במקום שבו התדר נשמע.";
     const why = !judgedByTarget
-      ? "התדר לא נשמע כאן, אז ההגבר נקבע לפי רצפת הרעש בלבד. עדיף לכייל במקום שבו התדר נשמע."
+      ? unheard
       : `ההגבר לא שונה: ${result.apply_reason || result.status}`;
     calibrationOutcome(why);
     speak("הכיול הסתיים. בדוק את המסך.", { urgent: true });
@@ -644,12 +815,50 @@ async function startDrive() {
   S.lastHeard = null;
   S.pullOverBin = null;
   S.gpsLost = false;
+  enterDrive();
+  speak("הנסיעה התחילה. מודד.");
+  pollLive();
+}
+
+/* The drive screen, for a drive just started or one found running. */
+function enterDrive() {
   S.driveWasRunning = true;
+  S.follow = true;
+  const intermittent = S.active.emission === "intermittent";
+  // A burst is caught only by being there when it is sent: an intermittent
+  // target gets longer stationary measurements, and says why.
+  setHoldSeconds(intermittent ? 180 : 60);
+  $("#hold-length").hidden = !intermittent;
+  $("#drive-note").hidden = !intermittent;
+  $("#drive-note").textContent = intermittent
+    ? "יעד לסירוגין: נסיעה שומעת אותו רק אם שידר בדיוק כשעברת. עצירה למדידה במקום אחד תופסת הרבה יותר."
+    : "";
   $("#drive-title").innerHTML = `${num(mhz(S.active.frequency_hz))} MHz · בנסיעה`;
   show("drive");
   holdScreenAwake();
-  speak("הנסיעה התחילה. מודד.");
-  pollLive();
+}
+
+function holdLabel() {
+  const seconds = S.holdSeconds;
+  return seconds % 60 === 0 && seconds > 60
+    ? `מדוד כאן ${num(seconds / 60)} דק׳`
+    : `מדוד כאן ${num(seconds)} ש׳`;
+}
+
+function setHoldSeconds(seconds) {
+  S.holdSeconds = seconds;
+  $$("[data-hold]").forEach((node) => {
+    node.setAttribute("aria-pressed", String(Number(node.dataset.hold) === seconds));
+  });
+  const button = $("#hold");
+  if (!button.disabled) button.innerHTML = holdLabel();
+}
+
+function secondsText(seconds) {
+  const whole = Math.ceil(seconds);
+  return whole >= 90
+    ? num(`${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`)
+    : `${num(whole)} ש׳`;
 }
 
 async function pollLive() {
@@ -681,15 +890,24 @@ function renderDrive(payload) {
   const target = payload.target;
   const lastCell = $("#hud-last");
   const last = target && target.last_bin;
+  // The number alone in large type, the words under it: on a phone held
+  // upright "נשמע · 15 dB" did not fit, and the level was what got cut off.
   if (!last) {
     lastCell.className = "silent";
     $("#hud-last-v").textContent = "ממתין…";
+    $("#hud-last-l").textContent = "מדידה ראשונה";
   } else if (last.heard) {
     lastCell.className = "heard";
-    $("#hud-last-v").innerHTML = `נשמע · ${num(Math.round(last.level_db))} dB`;
+    $("#hud-last-v").innerHTML = num(`${Math.round(last.level_db)} dB`);
+    $("#hud-last-l").textContent = "נשמע · מדידה אחרונה";
+  } else if (last.absence_is_evidence) {
+    lastCell.className = "silent";
+    $("#hud-last-v").textContent = "לא נשמע";
+    $("#hud-last-l").textContent = "מדידה אחרונה";
   } else {
     lastCell.className = "silent";
-    $("#hud-last-v").textContent = last.absence_is_evidence ? "לא נשמע" : "לא שודר / לא נשמע";
+    $("#hud-last-v").textContent = "שקט";
+    $("#hud-last-l").textContent = "לא שודר או לא נשמע";
   }
   const bins = payload.bin_count || 0;
   // Short enough for a phone held upright: "12/30", heard over measured.
@@ -730,10 +948,16 @@ function renderDrive(payload) {
   const holdButton = $("#hold");
   if (hold.active) {
     holdButton.disabled = true;
-    holdButton.innerHTML = `עומד · ${num(Math.ceil(hold.seconds_left))} ש׳`;
+    holdButton.innerHTML = `עומד · ${secondsText(hold.seconds_left)}`;
+    S.holdWasActive = true;
   } else if (!hold.requested) {
     holdButton.disabled = false;
-    holdButton.innerHTML = `מדוד כאן ${num(60)} ש׳`;
+    holdButton.innerHTML = holdLabel();
+    if (S.holdWasActive) {
+      // The driver is looking at the road, not at a countdown.
+      S.holdWasActive = false;
+      speak("המדידה במקום הסתיימה. אפשר לנסוע.", { urgent: true });
+    }
   }
   drawDrive(payload);
 }
@@ -742,8 +966,15 @@ async function requestHold() {
   const button = $("#hold");
   button.disabled = true;
   try {
-    const result = await post("/api/live/hold", { seconds: 60 });
-    if (result.accepted) speak("עמוד במקום. מודד שישים שניות.", { urgent: true });
+    const result = await post("/api/live/hold", { seconds: S.holdSeconds });
+    if (result.accepted) {
+      speak(
+        S.holdSeconds > 60
+          ? `עמוד במקום. מודד ${S.holdSeconds / 60} דקות.`
+          : "עמוד במקום. מודד שישים שניות.",
+        { urgent: true },
+      );
+    }
     else { button.disabled = false; banner(result.reason || "המדידה לא התחילה"); }
   } catch (error) {
     button.disabled = false;
@@ -835,7 +1066,11 @@ function statusExplanation(solution) {
     case "weak_geometry":
       return "כל המדידות מאותו צד. מדידות מסביב למשדר יסגרו את האזור הרבה יותר מנסיעה ארוכה בצד אחד.";
     case "insufficient_evidence":
-      return "צריך עוד מדידות, גם במקומות שבהם התדר לא נשמע.";
+      // For a bursty target a silent place says nothing, so only places
+      // that heard it add up.
+      return S.active && S.active.emission === "intermittent"
+        ? "צריך עוד מקומות שבהם התדר נשמע. ליעד שמשדר לסירוגין, עצירה למדידה תופסת אותו הרבה יותר מנסיעה."
+        : "צריך עוד מדידות, גם במקומות שבהם התדר לא נשמע.";
     default:
       return "";
   }
@@ -847,11 +1082,13 @@ function showResult(result) {
   const drawable = Boolean(result && result.regions && (result.regions.features || [])
     .some((feature) => feature.geometry));
   $("#region-age").hidden = !drawable;
-  if (drawable) $("#region-age").textContent = "אזור מהחישוב האחרון";
+  renderResultAge();
   if (!result) {
     $("#res-title").textContent = "אין עדיין תוצאה";
     $("#res-facts").hidden = true;
-    ["#res-plan", "#res-suspect", "#res-truth"].forEach((id) => { $(id).hidden = true; });
+    ["#res-plan", "#res-suspect", "#res-truth", "#res-nav", "#res-when"].forEach((id) => {
+      $(id).hidden = true;
+    });
     return;
   }
   if (result.error) {
@@ -870,6 +1107,9 @@ function showResult(result) {
   const planNode = $("#res-plan");
   const stops = (plan && plan.top_stops) || [];
   const explanation = statusExplanation(solution);
+  const navigable = stops.length > 0 && typeof stops[0].latitude === "number";
+  $("#res-nav").hidden = !navigable;
+  if (navigable) $("#res-nav").href = navigationLink(stops[0].latitude, stops[0].longitude);
   if (stops.length && stops[0].bearing_from_mode_deg !== undefined) {
     const km = (stops[0].distance_from_mode_m / 1000).toFixed(1);
     planNode.innerHTML =
@@ -904,6 +1144,32 @@ function showResult(result) {
   } else {
     truthNode.hidden = true;
   }
+}
+
+/* When the region on the map was computed: on the map while driving, and
+ * under the title on the result screen. Refreshed on a timer, since a region
+ * left on screen grows old without anything else changing. */
+function renderResultAge() {
+  const result = S.lastResult;
+  const age = result && result.solved_at_utc ? ageText(result.solved_at_utc) : "";
+  $("#region-age").textContent = age && age !== "עכשיו" ? `אזור מחישוב ${age}` : "אזור מהחישוב האחרון";
+  const when = $("#res-when");
+  when.hidden = !(result && result.solution && age);
+  if (!when.hidden) {
+    const campaign = result.campaign_id ? ` · קמפיין ${num(escapeHtml(result.campaign_id))}` : "";
+    when.innerHTML = `חושב ${age}${campaign}`;
+  }
+}
+setInterval(renderResultAge, 30000);
+
+/* A link the phone's own maps app opens. `geo:` works with no network on
+ * Android, where the Pi's hotspot is often the only one; elsewhere a web
+ * link. Sent with no referrer, so the address of this page stays here. */
+function navigationLink(latitude, longitude) {
+  const at = `${latitude.toFixed(6)},${longitude.toFixed(6)}`;
+  return /Android/i.test(navigator.userAgent)
+    ? `geo:${at}?q=${at}`
+    : `https://www.google.com/maps/search/?api=1&query=${at}`;
 }
 
 function speakPlan(stop) {
@@ -942,8 +1208,8 @@ function fillAdvanced() {
     $("#adv-rate").value = String(active.tuning.sample_rate_hz / 1e6);
     $("#adv-auto").hidden = active.tuning.source !== "auto";
     const gain = active.gain;
-    $("#adv-gain").textContent =
-      `IFGR ${gain.if_gain_reduction_db} · LNA ${gain.lna_state}` +
+    $("#adv-gain").innerHTML =
+      num(`IFGR ${gain.if_gain_reduction_db} · LNA ${gain.lna_state}`) +
       (gain.calibrated_at_utc ? " · מכויל" : " · לא כויל");
     const locked = active.run_count > 0;
     $$("[data-bw]").forEach((node) => { node.disabled = locked; });
@@ -1069,7 +1335,7 @@ async function saveAdvanced() {
       bandwidth: Number(pressed("bw") || 12500),
       truth,
     };
-    show(S.previous === "advanced" ? "home" : S.previous);
+    back();
     return;
   }
   const payload = {
@@ -1087,7 +1353,7 @@ async function saveAdvanced() {
     const answer = await post("/api/locate/target", payload);
     S.active = answer.active;
     loadTargets();
-    show(S.previous === "advanced" ? "home" : S.previous);
+    back();
   } catch (err) {
     error.hidden = false;
     error.textContent = err.message;
@@ -1103,7 +1369,6 @@ async function restartCampaign() {
     await loadTargets();
     showResult(null);
     $("#freq").value = mhz(S.active.frequency_hz);
-    updateHomeHint();
     show("home");
   } catch (err) {
     $("#adv-error").hidden = false;
@@ -1128,15 +1393,32 @@ function fillMenu() {
 /* ------------------------------------------------------------ wiring */
 
 function wire() {
-  $$("[data-go]").forEach((node) => node.addEventListener("click", () => show(node.dataset.go)));
-  $$("[data-back]").forEach((node) => node.addEventListener("click", () => {
-    show(S.previous && S.previous !== S.screen ? S.previous : "home");
+  $$("[data-go]").forEach((node) => node.addEventListener("click", () => {
+    const name = node.dataset.go;
+    if (OVERLAYS.has(name)) openOverlay(name); else show(name);
   }));
+  $$("[data-back]").forEach((node) => node.addEventListener("click", back));
   $("#start").addEventListener("click", startLocate);
+  $("#home-result").addEventListener("click", viewResult);
+  $("#follow").addEventListener("click", followCar);
   $("#freq").addEventListener("input", () => {
-    $$(".chip").forEach((node) => node.setAttribute("aria-pressed", "false"));
-    updateHomeHint();
+    const value = parseFrequency();
+    const known = value ? knownTargetFor(value) : null;
+    $$(".chip").forEach((node, index) => {
+      node.setAttribute("aria-pressed", String(Boolean(known) && S.targets[index] === known));
+    });
+    updateHome();
   });
+  $$("[data-home-emission]").forEach((node) => node.addEventListener("click", () => {
+    const value = parseFrequency();
+    const known = value ? knownTargetFor(value) : null;
+    if (known) S.emissionChoice[known.frequency_hz] = node.dataset.homeEmission;
+    else S.draft.emission = node.dataset.homeEmission;
+    updateHome();
+  }));
+  $$("[data-hold]").forEach((node) => node.addEventListener("click", () => {
+    setHoldSeconds(Number(node.dataset.hold));
+  }));
   $("#freq").addEventListener("keydown", (event) => { if (event.key === "Enter") startLocate(); });
   $("#cal-cancel").addEventListener("click", cancelCalibration);
   $("#cal-retry").addEventListener("click", startCalibration);
@@ -1177,7 +1459,7 @@ async function pollHome() {
   if (S.screen === "home") {
     try { await refreshState(); } catch (_) { /* shown on the next success */ }
   }
-  setTimeout(pollHome, 5000);
+  setTimeout(pollHome, 4000);
 }
 
 async function boot() {
@@ -1192,7 +1474,7 @@ async function boot() {
   }
   await loadTargets();
   if (S.active) $("#freq").value = mhz(S.active.frequency_hz);
-  updateHomeHint();
+  updateHome();
   if (!window.isSecureContext && !S.settings.gnss_device) {
     banner("החיבור אינו https, אז הטלפון לא ישתף מיקום. פתח את הכתובת עם https.");
   }
@@ -1212,10 +1494,7 @@ async function boot() {
     (job.status === "running" || job.status === "pending"));
   if (payload.live && payload.live.running && S.active) {
     S.liveJobId = payload.live.job_id;
-    S.driveWasRunning = true;
-    $("#drive-title").innerHTML = `${num(mhz(S.active.frequency_hz))} MHz · בנסיעה`;
-    show("drive");
-    holdScreenAwake();
+    enterDrive();
     pollLive();
   } else if (calibrating && S.active) {
     show("calibrate");
