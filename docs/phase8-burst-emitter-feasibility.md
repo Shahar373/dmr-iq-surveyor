@@ -35,6 +35,42 @@ detections were used and the levels were not diluted, the 90 % region held the t
 exceptions found here (section 4.4): a bursty emitter declared `continuous` and driven past, and
 levels of sub-second bursts diluted by several dB.
 
+### 1.1 The owner's case: bursts of about 30 ms
+
+After the first version of this study the owner said that each burst of the transmitter of
+interest is typically about 30 ms long. How the bursts repeat was not yet known, and for a 30 ms
+burst that is the whole question. Measured the same way as section 3.2 (20 trials per cell, drive
+bin of 10 s / hold of 60 s; a burst falls in every dwell in all of these rows):
+
+| a 30 ms burst every | heard today, on-level 20 dB | heard today, on-level 10 dB | level error today | gated prototype: heard | envelope prototype: heard |
+|---|---:|---:|---:|---:|---:|
+| 60 ms (30 on / 30 off) | 100 / 100 % | 100 / 100 % | −1.6 dB | 100 % | – |
+| 120 ms | 100 / 100 % | 100 / 100 % | −4.4 dB | 100 % | – |
+| 250 ms | 100 / 100 % | 95 / 100 % | −7.5 dB | 100 % | – |
+| 0.5 s | 80 / 75 % | 50 / 70 % | −9 dB | 100 % | – |
+| 1 s | 5 / 10 % | 0 / 5 % | – | 80–95 % | 100 % |
+| 5 s | 0 / 0 % | 0 / 0 % | – | 70–90 % | 100 % (per burst) |
+
+("Heard" is drive bin / hold. The envelope column is one 30 ms burst in a second, 100 trials at
+each of 3, 6, 10 and 20 dB: every one detected, level within ±1 dB, no false alarm in 100
+noise-only seconds.)
+
+- **A fast train of 30 ms bursts is located today.** While the transmitter is keyed in a TDMA-like
+  30 on / 30 off pattern, a window sees it exactly as it sees a carrier 3 dB weaker. If the
+  transmissions themselves come and go (seconds of train, then silence), it is the "bursts of a
+  second or more" row of the table above: declare it `intermittent` and stand.
+- **Up to about four bursts a second it is still heard, but 4–9 dB low**, so to a half or two
+  thirds of the range.
+- **One 30 ms burst a second or sparser is not heard today**, in a drive bin or in a hold, at
+  10 dB or at 20 dB. A hold does not help: every window is blind in the same way.
+- The gated level (B1) is a partial answer for sparse 30 ms bursts — it sees most of them, but
+  when the burst only half fills the one frame that caught it the level reads low (a tail of
+  −4 to −15 dB). **The channel envelope (B2) is the answer for this case**: every 30 ms burst,
+  down to 3 dB, at the right level.
+
+So for this transmitter the order of section 7 changes: **B2 first**, unless the bursts turn out
+to come as a fast train, in which case nothing is needed to start measuring in the field.
+
 ## 2. What a burst meets on the way to the solver
 
 Nothing below is new; it is the existing chain, read with a burst in mind.
@@ -397,8 +433,10 @@ table or command) and each has to show its effect with `scripts/measure_burst_de
 | **B3** absences that count in proportion | an optional per-measurement probability that the emitter transmitted during the dwell (`q`, default 1 = today's continuous behaviour; `intermittent` without it = today's ignored). Set from the dwell and the pattern B1/B2 observed | with stands long enough for q ≥ 0.8: mode error about halved and regions that close again (section 4.4, finding 5). Little below q = 0.5 | medium: touches the solver's likelihood, so `geo calibrate` decides. A q wrong by 0.3 either way kept coverage at 88–97 % here |
 | **B4** the page | hold length suggested from the observed gap; "heard 4 s of 60" in the HUD | fewer wasted stands | low |
 
-B1 is the first step whatever else is decided: it is small, it is where the measured loss is
-largest, and B3's `q` needs the on-fraction it produces.
+In general B1 is the first step: it is small, it is where the measured loss is largest for
+bursts of 60 ms and more, and B3's `q` needs the on-fraction it produces. For the owner's 30 ms
+bursts (section 1.1) B2 comes first, because it does what B1 does and also sees a single 30 ms
+burst, which B1 does only most of the time and at a level that can read far too low.
 
 ## 8. What this study did not cover
 
@@ -423,6 +461,11 @@ largest, and B3's `q` needs the on-fraction it produces.
     python scripts/measure_burst_detection.py --experiment dwell --levels 20 --trials 30 --seed 3 \
         --trains 0.5/30,1/10,3/30,3/120,10/60
     python scripts/measure_burst_detection.py --experiment envelope --levels 6,10,20
+    # section 1.1, once with --levels 10 and once with --levels 20:
+    python scripts/measure_burst_detection.py --experiment dwell --levels 20 --trials 20 --seed 5 \
+        --trains 0.03/0.06,0.03/0.12,0.03/0.25,0.03/0.5,0.03/1,0.03/5
+    python scripts/measure_burst_detection.py --experiment envelope --levels 3,6,10,20 \
+        --envelope-bursts-ms 30 --trials 100 --seed 7
     python scripts/calibrate_burst_emitter.py --scenario closed30
     python scripts/dev_locate_sim.py --burst-on 4 --burst-period 20    # the page, on a bursty target
 
