@@ -79,6 +79,9 @@ The Phase 7 rules apply unchanged (`not_covered`, `no_position`, `run_excluded`,
   evidence. For an intermittent one it may only mean "it was not transmitting just then", so the
   row is kept, with the reason, and the solver does not use it. Detections of an intermittent
   emitter are used normally. (Stage 3 revisits this with occupancy-aware dwell.)
+  What a transmitter that sends in bursts does to detection, to the level and to the region, and
+  what "occupancy-aware" would buy, is measured in
+  [`phase8-burst-emitter-feasibility.md`](phase8-burst-emitter-feasibility.md) (2026-12-07).
 
 ### 3.4 Known positions ("truth")
 

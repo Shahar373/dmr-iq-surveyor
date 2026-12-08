@@ -31,6 +31,8 @@ The project is designed for a Raspberry Pi and SDRplay workflow. Wideband IQ fil
 - [`docs/phase6a-survey.md`](docs/phase6a-survey.md)
 - [`docs/phase7-geolocation-design.md`](docs/phase7-geolocation-design.md)
 - [`docs/phase8-fixed-emitter-geolocation.md`](docs/phase8-fixed-emitter-geolocation.md)
+- [`docs/phase8-field-app-locate.md`](docs/phase8-field-app-locate.md)
+- [`docs/phase8-burst-emitter-feasibility.md`](docs/phase8-burst-emitter-feasibility.md)
 - [`docs/projects-and-campaigns.md`](docs/projects-and-campaigns.md)
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 - [`docs/PHASE7-FIELD-GEOLOCATION.md`](docs/PHASE7-FIELD-GEOLOCATION.md)
@@ -734,6 +736,36 @@ dmr-surveyor geo emitter solve --output-root runs/emitters
 An `intermittent` emitter's non-detections are kept with the reason `absence_not_evidence` and not
 used: not hearing it may only mean it was off. Two declared emitters within tolerance of each other
 are both `ambiguous`, never guessed.
+
+A transmitter that sends in bursts (a beacon, a TDMA slot, a trunked site whose channels come and
+go) does not have to be described beforehand. `geo emitter burst-profile` follows a channel of a
+recording sample by sample and reports what it does: how long a burst lasts, how often bursts and
+whole transmissions come, what share of the time it is on, and its S/N while on. With `--scan` it
+asks the same of every channel step in the capture and lists the ones that were on at all, so not
+even the frequency has to be known:
+
+```bash
+dmr-surveyor geo emitter burst-profile capture.wav --frequency-mhz 469.350 --scan --output profile.json
+```
+
+A live drive does the same for a Locate target declared `intermittent`: its bursts are heard even
+when the averaged spectrum misses them, and its level is the level while it is on, whatever the
+pattern. Nothing is decoded. See
+[`docs/phase8-burst-emitter-feasibility.md`](docs/phase8-burst-emitter-feasibility.md), section 10.
+
+One place that transmits on several frequencies in turn, such as a trunked site's repeaters, is
+declared as one emitter with further frequencies. A measurement of it is heard when any of them
+is, says which, and a silence counts only where all of them were looked at:
+
+```bash
+dmr-surveyor geo emitter frequencies site_a --also-mhz 469.3625 --also-mhz 469.500
+dmr-surveyor geo emitter frequencies site_a            # show them
+dmr-surveyor geo emitter frequencies site_a --clear    # one frequency again
+```
+
+The detector is still given only a window to look at; the list changes which observations are
+read as this emitter. On the Locate page the same list is "תדרים נוספים של אותו אתר" in the
+target's settings, and the drive then follows every one of them (section 11 of the same document).
 
 Stops closer together than `--shadowing-correlation-m` (default 500 m) share their shadow fading
 and are counted as less than one independent measurement each. Without this, dense drive data gave

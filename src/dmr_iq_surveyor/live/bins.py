@@ -146,6 +146,12 @@ class BinVisit:
     # Consecutive windows skipped by the spread-sampling gate because the
     # receiver had not moved far enough since the last kept window.
     stalled_windows: int = 0
+    # What each window showed of one declared channel's bursts
+    # (`survey.burst.WindowBursts`), when the drive was asked to follow one.
+    bursts: list[Any] = field(default_factory=list)
+    # ... and of each further channel followed with it, in the order the
+    # session was given them: one list of windows per channel.
+    further_bursts: list[list[Any]] = field(default_factory=list)
 
     @property
     def window_count(self) -> int:
